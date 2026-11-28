@@ -52,7 +52,11 @@ class GoogleAccountError(ValueError):
     MESSAGES = {
         "invalid_identity": "Google sign-in could not be verified. Please try again.",
         "profile_required": "Use a verified Gmail or Google Workspace account, or create an account with email and password first.",
-        "account_exists": "Log in with your current password, then connect Google in Account settings.",
+        "account_exists": (
+            "You already have a Data Genie account with the email you selected in Google. "
+            "Enter that address in Email and your Data Genie password in Password, then select Log in. "
+            "To reset your password, select “Forgot password?” next to the Password field."
+        ),
         "identity_in_use": "This Google account is already connected to another Data Genie account.",
         "already_linked": "A different Google account is already connected to this Data Genie account.",
         "email_not_allowed": "Use a personal, work, or school email approved for this installation.",

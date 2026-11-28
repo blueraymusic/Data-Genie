@@ -164,15 +164,18 @@ describe('Google sign-in', () => {
     expect(screen.queryByText(/<script>/)).toBeNull();
     expect(await screen.findByRole('link', { name: 'Continue with Google' })).toBeTruthy();
   });
-  it('explains how to connect an existing password account', () => {
+  it('offers password sign-in and reset when the email is already registered', () => {
     history.replaceState({}, '', '/signin?google_error=account_exists');
     render(
       <Router>
         <AuthPage />
       </Router>,
     );
-    expect(screen.getByRole('alert').textContent).toContain(
-      'connect Google from Account & preferences',
+    expect(screen.getByRole('alert').textContent).toBe(
+      'You already have a Data Genie account with the email you selected in Google. Enter that address in Email and your Data Genie password in Password, then select Log in. To reset your password, select “Forgot password?” next to the Password field.',
+    );
+    expect(screen.getByRole('link', { name: 'Forgot password?' }).getAttribute('href')).toBe(
+      '/forgot-password',
     );
   });
   it('explains sign-in throttling without encouraging immediate retries', () => {

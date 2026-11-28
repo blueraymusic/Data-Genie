@@ -948,7 +948,7 @@ export const faqGroups = [
       {
         question: 'Can I log in with Google?',
         search:
-          'When enabled on this installation, choose Sign up with Google to create an account or Continue with Google to log in. It supports Google accounts alongside Data Genie passwords. To connect Google to an existing password account, log in first and use Connect Google in Account & preferences. A matching email does not automatically connect accounts. Google-only accounts manage their password with Google. Logging out of Data Genie does not log you out of Google everywhere.',
+          'When Google is enabled, choose Sign up with Google to create an account or Continue with Google to log in to an account already connected to Google. If you already have a Data Genie account with the email you selected in Google, enter that address and your Data Genie password on the log-in page, then select Log in. To reset your password, select Forgot password next to the Password field. Enter the same email address and select Send reset instructions. Google linking is unavailable in Account & preferences. Google-only accounts manage their password with Google. Signing out ends your Data Genie session.',
         answer: (
           <>
             <p>
@@ -957,9 +957,15 @@ export const faqGroups = [
               stays available.
             </p>
             <p>
-              To add it to an existing account, log in with your Data Genie password, then choose{' '}
-              <strong>Connect Google</strong> in <strong>Account &amp; preferences</strong>. A
-              matching email never connects accounts automatically.
+              If you already have a Data Genie account with the email you selected in Google, enter
+              that address in <strong>Email</strong> and your Data Genie password in{' '}
+              <strong>Password</strong>, then select <strong>Log in</strong>. Google linking is
+              unavailable in <strong>Account &amp; preferences</strong>.
+            </p>
+            <p>
+              To reset your password, select <strong>Forgot password?</strong> next to the{' '}
+              <strong>Password</strong> field. Enter the same email address and select{' '}
+              <strong>Send reset instructions</strong>.
             </p>
             <p>
               Google-only accounts manage their password with Google. Signing out of Data Genie ends

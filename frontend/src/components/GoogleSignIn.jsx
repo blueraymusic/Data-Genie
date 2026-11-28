@@ -27,7 +27,7 @@ const errors = {
   profile_required:
     'Google did not provide the profile details needed to create your account. Use email sign-up instead.',
   account_exists:
-    'Log in with your existing Data Genie password, then connect Google from Account & preferences.',
+    'You already have a Data Genie account with the email you selected in Google. Enter that address in Email and your Data Genie password in Password, then select Log in. To reset your password, select “Forgot password?” next to the Password field.',
   already_linked: 'That Google account is already connected to another Data Genie account.',
   link_expired: 'The connection request expired. Confirm your Data Genie password and start again.',
   rate_limited: 'Too many sign-in attempts. Wait a few minutes before trying again.',
