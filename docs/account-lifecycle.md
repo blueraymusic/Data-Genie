@@ -4,16 +4,18 @@
 
 ## What happens when someone creates an account
 
-1. On **Sign up**, enter a first name, last name, and email, then choose **Continue**. Enter matching passwords on the second step and choose **Create account**. **Back** preserves the details you entered. Passwords must contain 15–128 characters. Use a personal, work, or school email; common disposable email providers are blocked. The **Terms & Conditions** link opens separately so the signup draft stays in place.
+1. To sign up with email and password, enter a first name, last name, and email on **Sign up**, then choose **Continue**. Enter matching passwords on the second step and choose **Create account**. **Back** preserves the details you entered. Passwords must contain 15–128 characters. Use a personal, work, or school email; common disposable email providers are blocked. The **Terms & Conditions** link opens separately so the signup draft stays in place.
 2. Hosted signup sends a six-digit verification code through the configured email provider. The page explains that existing account holders will be guided to login or password reset after verification. No account or browser login exists yet. Codes expire in five minutes, allow three incorrect attempts, and can be resent after a minute. A replacement code invalidates the old one.
 3. A correct code creates an account in the installation's metadata repository. The repository keeps the name, normalized unique email, and a salted PBKDF2 password hash. It does not store the original password. A browser receives an HttpOnly login cookie and a CSRF token for account/data changes.
 4. If that email already belongs to an account, successful mailbox verification displays **Log in** and **Reset password**. It does not replace the existing password, create another account, or sign into the existing account. The initial signup response does not disclose whether the email is registered.
 5. The app opens **Choose your database**, or **Teams** if the person followed an invitation. A personal workspace is provisioned when workspace/database services first load. A new account starts without shared database permissions. Creating or uploading a database adds it to the selected workspace; joining a team requires the invitation's matching email and code.
 6. The account, saved sessions, and request history remain in this installation. A locally created account is separate from a hosted account. Signing out ends the browser login without deleting saved databases or history.
 
+To create a hosted account with Google, choose **Sign up with Google** and select your verified Gmail or managed Google Workspace address. Data Genie sends a six-digit code to that email address. Enter it in the same browser to create the account and start your Data Genie session. The same expiry, attempt limit and resend cooldown apply. Returning Google users choose **Continue with Google** and sign in directly.
+
 New email and Google accounts see a walkthrough on their first visit to **Databases**. It highlights controls across the app using sample data and works before a database is connected. Finishing or skipping saves the preference to the account. **Take the walkthrough** sits below **Default workspace view** in **Account & preferences**.
 
-For local development, verification is optional unless `GENIE_VERIFY_EMAIL=true` is set. Without verification, valid signup creates the account immediately. Do not use that mode for a hosted public registration flow.
+For local development, set `GENIE_VERIFY_EMAIL=true` to require the code for both signup methods. By default, local signup creates the account immediately after the details or Google identity are validated.
 
 ## Password attempts and login lifetime
 

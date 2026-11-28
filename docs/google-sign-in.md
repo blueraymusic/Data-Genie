@@ -42,13 +42,15 @@ Microsoft sign-in is retired. Its old Terraform inputs and historical `microsoft
 
 A Google identity is matched by its signed issuer and stable subject, never automatically by an email match. New Google accounts require a verified Gmail address or a verified managed Google Workspace address. A third-party email merely registered as a Google Account does not satisfy that new-account rule. Disposable-domain and optional organization-allowlist rules also apply to new accounts.
 
+On the hosted site, Data Genie sends a six-digit code to the address selected during first-time Google signup. Enter the code in the same browser to create the account and start a Data Genie session. Delivery uses the [same email provider and verification limits as password signup](account-lifecycle.md). Returning Google users sign in directly after Google authentication.
+
 If Data Genie already has a password account with the same email, continue signing in with its password. The Account page has no Google linking control. Previously linked Google identities continue to open the same account, even if the Google email changes. Google-only accounts sign in through Google. Signing out ends the Data Genie browser session.
 
 ## Verify locally and after deployment
 
 Use a separate development Web client when possible. Register `http://localhost:8000/api/auth/google/callback` exactly and set the three `GENIE_GOOGLE_` values privately in `.env`. Open the same `localhost` origin. The Python server handles the callback; a frontend-only Vite server cannot exchange the authorization code. If a different port is used, register and configure that exact callback.
 
-Before public rollout, complete a real Google redirect and callback with a test account. Verify first signup, logout and repeat login, cancellation, rejected or unverified email, and an email collision with an existing password account. Confirm password login still works, the same saved workspace returns, and no Google access/ID tokens appear in browser storage or app logs. Automated boundary tests do not replace this real provider test.
+For local verification tests, set `GENIE_VERIFY_EMAIL=true` and configure the email provider. Before public rollout, complete a real Google redirect and callback with a test account. Confirm that the first signup reaches **Check your email** and creates an account and session after a correct code. Check repeat login, cancellation, rejected or unverified email, and an email collision with an existing password account. Confirm password login still works, the same saved workspace returns, and browser storage and app logs stay free of Google access and ID tokens.
 
 ## References
 

@@ -21,6 +21,7 @@ from . import workbench
 from . import settings
 from . import authentication
 from . import google_auth
+from . import signup_verification
 from . import help_faq
 from . import workspace_api
 from . import agent_api
@@ -183,6 +184,13 @@ class Handler(BaseHTTPRequestHandler):
             value += "; Secure"
         self.response_cookies = [value]
 
+    def set_google_signup_cookie(self, challenge):
+        value = (f"{signup_verification.GOOGLE_SIGNUP_COOKIE}={challenge}; Path=/api/auth; HttpOnly; SameSite=Strict; "
+                 f"Max-Age={signup_verification.LIFETIME if challenge else 0}")
+        if settings.public_url():
+            value += "; Secure"
+        self.response_cookies.append(value)
+
     def redirect(self, location):
         return self.send_body(b"", "text/plain; charset=utf-8", 303, headers={"Location": location,
                               "Referrer-Policy": "no-referrer"})
@@ -237,19 +245,31 @@ class Handler(BaseHTTPRequestHandler):
                 if record["intent"] == "link":
                     google_auth.FlowStore(workbench.get_repository()).active_link(record)
                     user = accounts.link_google(record["account_id"], identity)
-                    # Replace the login that granted this link, even when the
-                    # Strict app cookie is absent on the cross-site callback.
-                    with workbench.get_repository()._connection(write=True) as connection:
-                        connection.execute("DELETE FROM browser_logins WHERE token_hash=?", (record["login_hash"],))
                 else:
-                    user = accounts.google_login(identity, self.client_address[0])
+                    user = accounts.google_login(identity, self.client_address[0],
+                                                 require_email_verification=signup_verification.required())
+                pending_signup = isinstance(user, authentication.GoogleSignup)
+                if not pending_signup:
+                    # Replace the prior login even if its Strict cookie was
+                    # absent on the cross-site callback.
                     if record["login_hash"]:
                         with workbench.get_repository()._connection(write=True) as connection:
                             connection.execute("DELETE FROM browser_logins WHERE token_hash=?", (record["login_hash"],))
-                token = accounts.issue_login(user["account_id"], self.login_token())
+                    token = accounts.issue_login(user["account_id"], self.login_token())
+            if pending_signup:
+                try:
+                    pending = signup_verification.SignupVerification(workbench.get_repository()).start_google(user)
+                except authentication.TooManyAttempts:
+                    raise
+                except ValueError:
+                    raise google_auth.GoogleError("verification_unavailable") from None
+                self.set_google_cookie("")
+                self.set_google_signup_cookie(pending["challenge"])
+                return self.redirect("/signup?google_verification=1")
             self.set_login_cookie(token)
             self.set_google_cookie("")
-            return self.redirect("/account?google=linked" if record["intent"] == "link" else "/databases")
+            # The signed-in page resumes any pending browser consent or team invitation.
+            return self.redirect("/account?google=linked" if record["intent"] == "link" else "/signin")
         except authentication.GoogleAccountError as error:
             code = {"identity_in_use": "already_linked", "invalid_identity": "invalid"}.get(error.code, error.code)
         except google_auth.GoogleError as error:
@@ -257,7 +277,10 @@ class Handler(BaseHTTPRequestHandler):
         except authentication.TooManyAttempts:
             code = "rate_limited"
         self.set_google_cookie("")
-        target = "/account" if record and record["intent"] in {"link", "link_grant"} else "/signin"
+        if record and record["intent"] in {"link", "link_grant"}:
+            target = "/account"
+        else:
+            target = "/signup" if code == "verification_unavailable" else "/signin"
         return self.redirect(target + "?google_error=" + code)
 
     def require_csrf(self):
@@ -328,6 +351,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"error": "Not found."}, 404)
             if parsed.path in {"/api/auth/google/start", google_auth.CALLBACK_PATH}:
                 return self.google_get(parsed.path, query)
+            if parsed.path == signup_verification.GOOGLE_SIGNUP_PATH:
+                challenge = self.cookie_value(signup_verification.GOOGLE_SIGNUP_COOKIE)
+                verification = signup_verification.SignupVerification(workbench.get_repository())
+                details = verification.google_details(challenge)
+                if details is None:
+                    return self.json({"error": "This signup expired. Start again with Google to request a new code."}, 404)
+                return self.json(details)
             if parsed.path == "/api/auth/session":
                 try:
                     user = self.account()
@@ -485,16 +515,22 @@ class Handler(BaseHTTPRequestHandler):
                     # Invalid bodies still spend IP capacity without inventing an email key.
                     accounts._reserve_attempt(self.client_address[0], parsed.path.rsplit("/", 1)[1])
                     raise
-                from .signup_verification import SignupVerification, required as verification_required
-                verification = SignupVerification(workbench.get_repository())
+                verification = signup_verification.SignupVerification(workbench.get_repository())
+                google_challenge = (self.cookie_value(signup_verification.GOOGLE_SIGNUP_COOKIE)
+                                    if payload.get("challenge") is None else None)
                 if parsed.path.endswith("resend"):
-                    return self.json(verification.resend(payload, self.client_address[0]), 202)
+                    result = verification.resend(payload, self.client_address[0], google_challenge=google_challenge)
+                    if google_challenge:
+                        self.set_google_signup_cookie(result.pop("challenge"))
+                    return self.json(result, 202)
                 if parsed.path.endswith("verify-email"):
-                    user = verification.verify(payload, self.client_address[0])
+                    user = verification.verify(payload, self.client_address[0], google_challenge=google_challenge)
+                    if google_challenge:
+                        self.set_google_signup_cookie("")
                     if user.get("sign_in_required"):
                         return self.json(user)
                 elif parsed.path.endswith("register"):
-                    if verification_required():
+                    if signup_verification.required():
                         return self.json(verification.start(payload, self.client_address[0]), 202)
                     user = accounts.register(payload.get("first_name"), payload.get("last_name"), payload.get("email"), payload.get("password"), self.client_address[0])
                 else:

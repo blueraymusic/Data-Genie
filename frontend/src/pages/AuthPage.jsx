@@ -4,6 +4,8 @@ import { useRouter, Link } from '../lib/router';
 import { AuthShell } from '../components/AuthShell';
 import { Icon } from '../components/Icon';
 import { GoogleSignIn, googleError, useGoogleSignIn } from '../components/GoogleSignIn';
+import { api } from '../lib/api';
+import { pendingAgentAuthorization } from '../lib/agentAuthorization';
 import { readWorkspaceInvitation } from '../lib/workspaceInvites';
 import { VerifySignup } from '../components/VerifySignup';
 
@@ -16,11 +18,77 @@ const emptyDetails = {
 };
 const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
+export function isGoogleSignupVerification(route) {
+  const [pathname, query] = route.split('#', 1)[0].split('?', 2);
+  return pathname === '/signup' && new URLSearchParams(query).get('google_verification') === '1';
+}
+
+function GoogleSignupVerification({ onVerified, onRestart }) {
+  const [result, setResult] = useState(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    api('/api/auth/google/signup-verification', { signal: controller.signal })
+      .then((details) => {
+        if (
+          !details?.verification_required ||
+          !details.email ||
+          !Number.isFinite(details.expires_at)
+        )
+          throw new Error('The server did not return a sign-up challenge.');
+        if (!controller.signal.aborted) setResult({ details });
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted)
+          setResult({ expired: error.status === 404 || error.status === 410 });
+      });
+    return () => controller.abort();
+  }, [retry]);
+
+  if (!result) return <p role="status">Loading your verification…</p>;
+  if (result.details)
+    return (
+      <VerifySignup
+        initial={result.details}
+        showHeading={false}
+        onVerified={onVerified}
+        onRestart={onRestart}
+      />
+    );
+  return (
+    <div className="auth-verification">
+      <p className="err" role="alert">
+        {result.expired
+          ? 'Your Google sign-up session expired or belongs to another browser. Start Google sign-up again.'
+          : 'We couldn’t load your Google sign-up verification. Try again.'}
+      </p>
+      <div className="account-profile-actions">
+        {!result.expired && (
+          <button
+            className="btn pri"
+            type="button"
+            onClick={() => {
+              setResult(null);
+              setRetry((attempt) => attempt + 1);
+            }}
+          >
+            Retry verification
+          </button>
+        )}
+        <button className="text-button" type="button" onClick={onRestart}>
+          Back to sign-up
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function AuthPage() {
   const { pathname, route, navigate } = useRouter(),
     { authenticate, refresh, error: authError, connectionError } = useAuth();
   const googleEnabled = useGoogleSignIn();
   const signup = pathname === '/signup';
+  const googleVerification = isGoogleSignupVerification(route);
   const googlePreviewUnavailable =
     signup && googleEnabled === false && loopbackHosts.has(window.location.hostname);
   const [verification, setVerification] = useState(null),
@@ -34,13 +102,14 @@ export default function AuthPage() {
     passwordField = useRef(null),
     previousStep = useRef(0);
   useEffect(() => {
-    document.title = (signup ? 'Sign up' : 'Log in') + ' | Data Genie';
+    document.title =
+      (googleVerification ? 'Verify email' : signup ? 'Sign up' : 'Log in') + ' | Data Genie';
     setError('');
     setShow(false);
     setVerification(null);
     setStep(0);
     setDetails(emptyDetails);
-  }, [signup]);
+  }, [signup, googleVerification]);
   useEffect(() => {
     if (previousStep.current !== step) {
       (step ? passwordField : firstField).current?.focus({ preventScroll: true });
@@ -50,6 +119,12 @@ export default function AuthPage() {
   function change(event) {
     const { name, value } = event.target;
     setDetails((current) => ({ ...current, [name]: value }));
+  }
+  function openWorkspace() {
+    navigate(
+      pendingAgentAuthorization() || (readWorkspaceInvitation() ? '/workspaces' : '/databases'),
+      true,
+    );
   }
   async function submit(event) {
     event.preventDefault();
@@ -82,7 +157,7 @@ export default function AuthPage() {
         return;
       }
       setDetails(emptyDetails);
-      navigate(readWorkspaceInvitation() ? '/workspaces' : '/databases', true);
+      openWorkspace();
     } catch (error) {
       setError(error.message);
     } finally {
@@ -101,7 +176,7 @@ export default function AuthPage() {
       setRetrying(false);
     }
   }
-  const checking = !!verification && signup;
+  const checking = signup && (googleVerification || !!verification);
   const feedback = error || authError || googleError(route);
   return (
     <AuthShell
@@ -124,7 +199,12 @@ export default function AuthPage() {
           Your Data Genie account has been deleted.
         </p>
       )}
-      {checking ? (
+      {googleVerification ? (
+        <GoogleSignupVerification
+          onVerified={openWorkspace}
+          onRestart={() => navigate('/signup', true)}
+        />
+      ) : checking ? (
         <VerifySignup
           initial={verification}
           showHeading={false}
@@ -132,9 +212,7 @@ export default function AuthPage() {
             setVerification(null);
             setStep(0);
           }}
-          onVerified={() =>
-            navigate(readWorkspaceInvitation() ? '/workspaces' : '/databases', true)
-          }
+          onVerified={openWorkspace}
         />
       ) : (
         <>

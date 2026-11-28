@@ -158,12 +158,19 @@ describe('compact account creation', () => {
     await events.type(screen.getByLabelText('Password', { exact: true }), password);
     await events.type(screen.getByLabelText('Confirm password'), password);
     await events.click(screen.getByRole('button', { name: 'Create account', exact: true }));
-    await screen.findByLabelText('Verification code');
+    const code = await screen.findByLabelText('Verification code');
     expect(screen.queryByRole('link', { name: 'Sign up with Google' })).toBeNull();
     expect(screen.queryByLabelText('First name')).toBeNull();
     expect(screen.getAllByRole('heading', { name: 'Check your email.', exact: true })).toHaveLength(
       1,
     );
+    auth.authenticate.mockResolvedValueOnce({ account_id: 1 });
+    await events.type(code, '123456');
+    await events.click(screen.getByRole('button', { name: 'Verify and create account' }));
+    expect(auth.authenticate).toHaveBeenLastCalledWith('verify-email', {
+      challenge: 'fixture-only',
+      code: '123456',
+    });
   });
 
   it('opens Terms separately so reviewing them does not navigate away or clear the draft', async () => {

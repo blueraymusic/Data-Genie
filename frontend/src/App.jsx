@@ -8,7 +8,7 @@ import HomePage from './pages/HomePage';
 import FaqPage from './pages/FaqPage';
 import ContactPage from './pages/ContactPage';
 import TermsPage from './pages/TermsPage';
-import AuthPage from './pages/AuthPage';
+import AuthPage, { isGoogleSignupVerification } from './pages/AuthPage';
 import PasswordRecoveryPage from './pages/PasswordRecoveryPage';
 import AgentConsentPage from './pages/AgentConsentPage';
 import { captureAgentAuthorization, pendingAgentAuthorization } from './lib/agentAuthorization';
@@ -19,25 +19,28 @@ const WorkspaceApp = lazy(() => import('./pages/WorkspaceApp'));
 function ProtectedPages() {
   const { user, loading } = useAuth(),
     { pathname, route, navigate } = useRouter();
+  const authPage = pathname === '/signin' || pathname === '/signup';
+  const googleVerification = isGoogleSignupVerification(route);
+  const finishingLogin = user && authPage && !googleVerification;
   useLayoutEffect(() => {
     captureAgentAuthorization(route);
     if (captureWorkspaceInvitation(route)) navigate('/workspaces', true);
   }, [route, navigate]);
   useEffect(() => {
-    if (!loading && !user && !['/signin', '/signup'].includes(pathname)) navigate('/signin', true);
-    if (!loading && user && ['/signin', '/signup'].includes(pathname))
+    if (!loading && !user && !authPage) navigate('/signin', true);
+    if (!loading && finishingLogin)
       navigate(
         pendingAgentAuthorization() || (readWorkspaceInvitation() ? '/workspaces' : '/databases'),
         true,
       );
-  }, [loading, user, pathname, navigate]);
-  if (loading)
+  }, [loading, user, pathname, authPage, finishingLogin, navigate]);
+  if (loading || finishingLogin)
     return (
       <AuthShell title="A moment, please." lead="Checking your login.">
         <p role="status">Loading…</p>
       </AuthShell>
     );
-  return user ? (
+  return user && !googleVerification ? (
     pathname === '/connect-agent' ? (
       <AgentConsentPage />
     ) : (

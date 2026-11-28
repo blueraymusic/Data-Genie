@@ -5,13 +5,19 @@ import json
 import re
 import secrets
 import time
+from contextlib import nullcontext
 from urllib.request import Request
 
 from . import settings
-from .authentication import Accounts, TooManyAttempts, password_hash, public_user, token_hash
+from .authentication import (
+    Accounts, GoogleSignup, GOOGLE_PASSWORD_SENTINEL, TooManyAttempts, password_hash, public_user, token_hash,
+)
+from .google_auth import durable
 
 LIFETIME = 300
 MAX_ATTEMPTS = 3
+GOOGLE_SIGNUP_COOKIE = 'data_genie_google_signup'
+GOOGLE_SIGNUP_PATH = '/api/auth/google/signup-verification'
 
 
 def required():
@@ -49,6 +55,11 @@ def digest(challenge, code):
     return hmac.new(challenge.encode(), str(code).encode(), hashlib.sha256).hexdigest()
 
 
+def challenge_hash(challenge, google):
+    # Google challenges use a separate namespace from password challenges.
+    return token_hash('google-signup:' + challenge if google else challenge)
+
+
 class SignupVerification:
     def __init__(self, repository):
         self.repository = repository
@@ -65,63 +76,105 @@ class SignupVerification:
         encoded = password_hash(payload.get('password'))
         return self._issue(names, email, encoded)
 
-    def _issue(self, names, email, encoded):
-        now = int(time.time())
-        challenge, code = secrets.token_urlsafe(32), f'{secrets.randbelow(1000000):06d}'
+    def start_google(self, signup):
+        return self._issue((signup.first_name, signup.last_name), signup.email, GOOGLE_PASSWORD_SENTINEL,
+                           google_identity=(signup.issuer, signup.subject), detached=True)
+
+    @staticmethod
+    def _find(connection, key, google):
+        return connection.execute('''SELECT v.*, g.issuer, g.subject
+            FROM signup_verifications v LEFT JOIN google_signup_verifications g USING(challenge_hash)
+            WHERE v.challenge_hash=? AND (g.challenge_hash IS NOT NULL)=?''', (key, google)).fetchone()
+
+    def _discard(self, key):
         with self.repository._connection(write=True) as connection:
-            connection.execute('DELETE FROM signup_verifications WHERE expires_at<=?', (now,))
-            previous = connection.execute('SELECT expires_at FROM signup_verifications WHERE email=?', (email,)).fetchone()
-            if previous and previous['expires_at'] - LIFETIME + 60 > now:
-                raise TooManyAttempts(previous['expires_at'] - LIFETIME + 60 - now)
-            connection.execute('DELETE FROM signup_verifications WHERE email=?', (email,))
-            connection.execute('INSERT INTO signup_verifications VALUES(?,?,?,?,?,?,?,0)',
-                (token_hash(challenge), digest(challenge, code), *names, email, encoded, now + LIFETIME))
+            connection.execute('DELETE FROM signup_verifications WHERE challenge_hash=?', (key,))
+
+    def google_details(self, challenge):
+        if not challenge:
+            return None
+        with self.repository._connection() as connection:
+            row = self._find(connection, challenge_hash(challenge, True), True)
+        if row and row['expires_at'] > time.time():
+            return {'verification_required': True, 'expires_at': row['expires_at'], 'email': row['email']}
+        return None
+
+    def _issue(self, names, email, encoded, *, google_identity=None, detached=False):
+        now = int(time.time())
+        # The Google callback owns short cloud transactions. Mail delivery
+        # stays outside its lock, including delivery failures.
+        transaction = durable if detached else nullcontext
+        with transaction():
+            if detached:
+                self.accounts._reserve_attempt('signup-email:' + token_hash(email), 'register')
+            with self.repository._connection(write=True) as connection:
+                connection.execute('DELETE FROM signup_verifications WHERE expires_at<=?', (now,))
+                previous = connection.execute('SELECT expires_at FROM signup_verifications WHERE email=?', (email,)).fetchone()
+                if previous and previous['expires_at'] - LIFETIME + 60 > now:
+                    raise TooManyAttempts(previous['expires_at'] - LIFETIME + 60 - now)
+                challenge, code = secrets.token_urlsafe(32), f'{secrets.randbelow(1000000):06d}'
+                key = challenge_hash(challenge, google_identity is not None)
+                connection.execute('DELETE FROM signup_verifications WHERE email=?', (email,))
+                connection.execute('INSERT INTO signup_verifications VALUES(?,?,?,?,?,?,?,0)',
+                    (key, digest(challenge, code), *names, email, encoded, now + LIFETIME))
+                if google_identity is not None:
+                    connection.execute('INSERT INTO google_signup_verifications VALUES(?,?,?)', (key, *google_identity))
+            try:
+                from .agent_tokens import AgentTokens
+                AgentTokens(self.repository).reserve('signup-email-delivery', 200, 86400)
+            except Exception:
+                self._discard(key)
+                raise
         try:
-            from .agent_tokens import AgentTokens
-            AgentTokens(self.repository).reserve('signup-email-delivery', 200, 86400)
             send_code(email, code)
         except Exception:
-            with self.repository._connection(write=True) as connection:
-                connection.execute('DELETE FROM signup_verifications WHERE challenge_hash=?', (token_hash(challenge),))
+            with transaction():
+                self._discard(key)
             raise
         return {'verification_required': True, 'challenge': challenge, 'expires_at': now + LIFETIME, 'email': email}
 
-    def resend(self, payload, client):
+    def resend(self, payload, client, *, google_challenge=None):
         self.accounts._reserve_attempt(client, 'register')
-        challenge = str(payload.get('challenge') or '')[:128]
+        google = google_challenge is not None
+        challenge = google_challenge if google else str(payload.get('challenge') or '')[:128]
         with self.repository._connection() as connection:
-            row = connection.execute('SELECT * FROM signup_verifications WHERE challenge_hash=?', (token_hash(challenge),)).fetchone()
+            row = self._find(connection, challenge_hash(challenge, google), google)
         if not row or row['expires_at'] <= time.time():
             raise ValueError('This signup expired. Start again to request a new code.')
         self.accounts._reserve_attempt('signup-email:' + token_hash(row['email']), 'register')
-        return self._issue([row['first_name'], row['last_name']], row['email'], row['password_hash'])
+        return self._issue((row['first_name'], row['last_name']), row['email'], row['password_hash'],
+                           google_identity=(row['issuer'], row['subject']) if google else None)
 
-    def verify(self, payload, client):
+    def verify(self, payload, client, *, google_challenge=None):
         self.accounts._reserve_attempt(client, 'login')
-        challenge = str(payload.get('challenge') or '')[:128]
+        google = google_challenge is not None
+        challenge = google_challenge if google else str(payload.get('challenge') or '')[:128]
+        key = challenge_hash(challenge, google)
         code = str(payload.get('code') or '')[:20]
-        user, existing, error = None, False, 'This code is invalid or expired. Request a new code.'
+        user, existing, error = None, None, 'This code is invalid or expired. Request a new code.'
         with self.repository._connection(write=True) as connection:
             connection.execute('DELETE FROM signup_verifications WHERE expires_at<=?', (int(time.time()),))
-            row = connection.execute('SELECT * FROM signup_verifications WHERE challenge_hash=?', (token_hash(challenge),)).fetchone()
+            row = self._find(connection, key, google)
             if row and row['attempts'] < MAX_ATTEMPTS:
                 if re.fullmatch(r'\d{6}', code) and hmac.compare_digest(row['code_hash'], digest(challenge, code)):
-                    if not self.accounts._account(connection, 'email', row['email']):
+                    if google and self.accounts._google_identity(connection, row['issuer'], row['subject']):
+                        existing = 'This Google account is already registered. Use Continue with Google on the log-in page.'
+                    elif self.accounts._account(connection, 'email', row['email']):
+                        existing = 'This email is already verified. Log in to your account, or reset your password to continue.'
+                    elif google:
+                        user = self.accounts._create_google_account(connection, GoogleSignup(
+                            row['issuer'], row['subject'], row['first_name'], row['last_name'], row['email']))
+                    else:
                         account_id = self.accounts._create_account(
                             connection, row['first_name'], row['last_name'], row['email'], row['password_hash'])
                         user = public_user(self.accounts._account(connection, 'account_id', account_id))
-                    else:
-                        # Only the person who proved mailbox access receives
-                        # this guidance. Never replace an existing password or
-                        # turn a signup code into a login for an existing account.
-                        existing = True
-                    connection.execute('DELETE FROM signup_verifications WHERE challenge_hash=?', (token_hash(challenge),))
+                    connection.execute('DELETE FROM signup_verifications WHERE challenge_hash=?', (key,))
                 else:
-                    connection.execute('UPDATE signup_verifications SET attempts=attempts+1 WHERE challenge_hash=?', (token_hash(challenge),))
+                    connection.execute('UPDATE signup_verifications SET attempts=attempts+1 WHERE challenge_hash=?', (key,))
                     remaining = MAX_ATTEMPTS - row['attempts'] - 1
                     error = f'Incorrect code. {remaining} attempts remaining.' if remaining else 'Three incorrect attempts. Request a new code.'
         if existing:
-            return {'sign_in_required': True, 'message': 'This email is already verified. Log in to your account, or reset your password to continue.'}
+            return {'sign_in_required': True, 'message': existing}
         if not user:
             raise ValueError(error)
         return user

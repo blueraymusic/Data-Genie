@@ -22,6 +22,8 @@ export function useGoogleSignIn() {
 const errors = {
   unavailable:
     'Google sign-in is unavailable right now. Try again or use your Data Genie password.',
+  verification_unavailable:
+    'We couldn’t send your verification code. Try again with Google in a moment.',
   cancelled: 'Google sign-in was cancelled. You can try again or use your Data Genie password.',
   invalid: 'Google sign-in could not be verified. Please start again.',
   profile_required:

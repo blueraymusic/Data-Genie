@@ -5,6 +5,7 @@ import hmac
 import re
 import secrets
 import time
+from dataclasses import dataclass
 
 
 PASSWORD_ITERATIONS = 600_000
@@ -17,6 +18,15 @@ MAX_REGISTER_IP_ATTEMPTS = 5
 COOKIE_NAME = "data_genie_login"
 MICROSOFT_PASSWORD_SENTINEL = "!microsoft"
 GOOGLE_PASSWORD_SENTINEL = "!google"
+
+
+@dataclass(frozen=True)
+class GoogleSignup:
+    issuer: str
+    subject: str
+    first_name: str
+    last_name: str
+    email: str
 
 
 class LoginRequired(PermissionError):
@@ -309,20 +319,18 @@ class Accounts:
                 (issuer, subject, account_id, int(time.time())))
             return public_user(self._account(connection, "account_id", account_id))
 
-    def google_login(self, identity, client="local"):
+    def google_login(self, identity, client="local", *, require_email_verification=False):
         """Resolve a verified issuer/subject, never an email, to an app account."""
         issuer, subject = _google_key(identity)
         with self.repository._connection() as connection:
-            known = connection.execute("""SELECT account_id FROM google_identities
-                WHERE provider='google' AND issuer=? AND subject=?""", (issuer, subject)).fetchone()
+            known = self._google_identity(connection, issuer, subject)
         if not known:
             # New SSO accounts share registration's per-IP budget. Reserve it
             # outside the write transaction to avoid nesting SQLite writers.
             self._reserve_attempt(client, "register")
         with self.repository._connection(write=True) as connection:
             # Recheck under the write lock: concurrent callbacks must converge.
-            known = connection.execute("""SELECT account_id FROM google_identities
-                WHERE provider='google' AND issuer=? AND subject=?""", (issuer, subject)).fetchone()
+            known = self._google_identity(connection, issuer, subject)
             if known:
                 return public_user(self._account(connection, "account_id", known["account_id"]))
             first_name, last_name, email = _google_profile(identity)
@@ -333,11 +341,23 @@ class Accounts:
                 raise GoogleAccountError("email_not_allowed") from None
             if self._account(connection, "email", email):
                 raise GoogleAccountError("account_exists")
-            account_id = self._create_account(connection, first_name, last_name, email, GOOGLE_PASSWORD_SENTINEL)
-            connection.execute("""INSERT INTO google_identities
-                (provider,issuer,subject,account_id,created_at) VALUES('google',?,?,?,?)""",
-                (issuer, subject, account_id, int(time.time())))
-            return public_user(self._account(connection, "account_id", account_id))
+            signup = GoogleSignup(issuer, subject, first_name, last_name, email)
+            if require_email_verification:
+                return signup
+            return self._create_google_account(connection, signup)
+
+    @staticmethod
+    def _google_identity(connection, issuer, subject):
+        return connection.execute("""SELECT account_id FROM google_identities
+            WHERE provider='google' AND issuer=? AND subject=?""", (issuer, subject)).fetchone()
+
+    def _create_google_account(self, connection, signup):
+        account_id = self._create_account(
+            connection, signup.first_name, signup.last_name, signup.email, GOOGLE_PASSWORD_SENTINEL)
+        connection.execute("""INSERT INTO google_identities
+            (provider,issuer,subject,account_id,created_at) VALUES('google',?,?,?,?)""",
+            (signup.issuer, signup.subject, account_id, int(time.time())))
+        return public_user(self._account(connection, "account_id", account_id))
 
     def link_google(self, account_id, identity):
         """Attach a verified identity after the caller reauthenticates locally."""
@@ -346,8 +366,7 @@ class Accounts:
             account = self._account(connection, "account_id", account_id)
             if account is None:
                 raise LoginRequired("Log in to continue.")
-            existing = connection.execute("""SELECT account_id FROM google_identities
-                WHERE provider='google' AND issuer=? AND subject=?""", (issuer, subject)).fetchone()
+            existing = self._google_identity(connection, issuer, subject)
             if existing:
                 if existing["account_id"] != account_id:
                     raise GoogleAccountError("identity_in_use")

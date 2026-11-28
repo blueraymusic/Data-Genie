@@ -453,7 +453,7 @@ describe('React pages and account flow', () => {
     );
     expect(chat.getByRole('heading', { name: 'How do I create an account?' })).toBeTruthy();
     expect(chat.getByRole('link', { name: 'Sign up' }).getAttribute('href')).toBe('/signup');
-    expect(chat.getByText(/enter the six-digit code sent to your email/)).toBeTruthy();
+    expect(chat.getByText(/emails a six-digit code for both sign-up methods/)).toBeTruthy();
     await events.click(chat.getByRole('link', { name: 'Read this in the FAQ' }));
     expect(location.hash).toBe('#faq-answer-how-do-i-create-an-account');
     expect(document.getElementById(location.hash.slice(1)).closest('details').open).toBe(true);
@@ -517,6 +517,92 @@ describe('React pages and account flow', () => {
     expect(chat.getByRole('link', { name: 'Read this in the FAQ' }).getAttribute('href')).toBe(
       '/faq#faq-answer-how-do-i-create-an-account',
     );
+  });
+
+  it('verifies a new Google account even when another account has a session', async () => {
+    history.replaceState({}, '', '/signup?google_verification=1');
+    const newUser = {
+      ...user,
+      account_id: 2,
+      email: 'google@example.test',
+      google_linked: true,
+      walkthrough_pending: true,
+    };
+    fetch.mockImplementation((path) => {
+      if (path === '/api/auth/session') return response({ user, csrf_token: 'old-csrf' });
+      if (path === '/api/auth/google/signup-verification')
+        return response({
+          verification_required: true,
+          email: newUser.email,
+          expires_at: Math.floor(Date.now() / 1000) + 300,
+        });
+      if (path === '/api/auth/verify-email')
+        return response({ user: newUser, csrf_token: 'new-csrf' });
+      return response({ sessions: [] });
+    });
+    const events = userEvent.setup();
+    render(<App />);
+    const code = await screen.findByLabelText('Verification code');
+    expect(location.search).toBe('?google_verification=1');
+    await events.type(code, '123456');
+    await events.click(screen.getByRole('button', { name: 'Verify and create account' }));
+    expect(await screen.findByRole('dialog', { name: 'Welcome to Data Genie' })).toBeTruthy();
+    expect(location.pathname).toBe('/databases');
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/auth/verify-email',
+      expect.objectContaining({ method: 'POST', body: '{"code":"123456"}' }),
+    );
+  });
+
+  it.each([
+    ['first-time Google email verification', '/signup?google_verification=1', true],
+    ['returning Google sign-in', '/signin', false],
+  ])('resumes agent consent after %s', async (_, returnPath, needsVerification) => {
+    const flow = 'a'.repeat(43);
+    const consentPath = '/connect-agent?flow=' + flow;
+    const consentApi = '/api/oauth/flow?flow=' + flow;
+    const googleUser = { ...user, google_linked: true, walkthrough_pending: needsVerification };
+    let signedIn = false;
+    history.replaceState({}, '', consentPath);
+    fetch.mockImplementation((path) => {
+      if (path === '/api/auth/session') return response({ user: signedIn ? googleUser : null });
+      if (path === '/api/auth/google/signup-verification')
+        return response({
+          verification_required: true,
+          email: googleUser.email,
+          expires_at: Math.floor(Date.now() / 1000) + 300,
+        });
+      if (path === '/api/auth/verify-email')
+        return response({ user: googleUser, csrf_token: 'new-csrf' });
+      if (path === consentApi)
+        return response({
+          client_name: 'Example client',
+          callback: 'https://client.example/callback',
+          scopes: ['databases:read'],
+          scope_labels: { 'databases:read': 'Read databases' },
+          workspaces: [{ workspace_id: 'personal', name: 'Personal workspace', role: 'owner' }],
+        });
+      return response({ sessions: [] });
+    });
+
+    const initial = render(<App />);
+    await screen.findByRole('heading', { name: 'Welcome back.' });
+    expect(location.pathname).toBe('/signin');
+    initial.unmount();
+
+    signedIn = !needsVerification;
+    history.replaceState({}, '', returnPath);
+    render(<App />);
+    if (needsVerification) {
+      const events = userEvent.setup();
+      await events.type(await screen.findByLabelText('Verification code'), '123456');
+      await events.click(screen.getByRole('button', { name: 'Verify and create account' }));
+    }
+
+    expect(await screen.findByRole('heading', { name: 'Example client' })).toBeTruthy();
+    expect(location.pathname + location.search).toBe(consentPath);
+    expect(fetch).toHaveBeenCalledWith(consentApi, expect.objectContaining({ method: 'GET' }));
+    expect(fetch.mock.calls.some(([path]) => path === '/api/oauth/consent')).toBe(false);
   });
 
   it('validates registration, opens the sample walkthrough, and remembers completion', async () => {

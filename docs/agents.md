@@ -7,7 +7,7 @@ Data Genie provides a hosted MCP server at **`https://data-genie.space/mcp`**, a
 ## Connect through your browser
 
 1. In a client supporting custom remote MCP servers with OAuth, enter `https://data-genie.space/mcp` as the server URL.
-2. Follow its sign-in link to Data Genie. Log in or create a Data Genie account.
+2. Follow its sign-in link to Data Genie. Log in or create an account. If you are signing up, enter the email code in the same browser to continue to the connection request.
 3. Review the client name and callback address. Names are self-reported, so check the destination.
 4. Choose one workspace and the actions you want to allow, then select **Allow connection**.
 5. Return to your agent. It discovers only the tools permitted by the connection and your current role.

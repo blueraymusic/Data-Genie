@@ -99,7 +99,7 @@ export const faqGroups = [
           'how do I sign up with Google',
         ],
         search:
-          'Create a Data Genie account or register using Sign up with Google or your name, email address and password. The hosted site sends a six-digit email verification code. Check spam if it doesn’t arrive.',
+          'Create a Data Genie account using Sign up with Google or your name, email address and password. For both methods, the hosted site emails a six-digit verification code before creating a new account. For Google, the code goes to the address you selected in Google. Check spam if it doesn’t arrive.',
         answer: (
           <>
             <p>
@@ -108,8 +108,12 @@ export const faqGroups = [
             </p>
             <p>
               For email sign-up, choose and confirm a password, then select{' '}
-              <strong>Create account</strong>. On the hosted site, enter the six-digit code sent to
-              your email to finish. Check spam if the code doesn’t arrive.
+              <strong>Create account</strong>.
+            </p>
+            <p>
+              On the hosted site, Data Genie emails a six-digit code for both sign-up methods. For
+              Google, it goes to the address you selected. Enter the code to finish creating your
+              account. Check spam if it doesn’t arrive.
             </p>
           </>
         ),
@@ -948,13 +952,14 @@ export const faqGroups = [
       {
         question: 'Can I log in with Google?',
         search:
-          'When Google is enabled, choose Sign up with Google to create an account or Continue with Google to log in to an account already connected to Google. If you already have a Data Genie account with the email you selected in Google, enter that address and your Data Genie password on the log-in page, then select Log in. To reset your password, select Forgot password next to the Password field. Enter the same email address and select Send reset instructions. Google linking is unavailable in Account & preferences. Google-only accounts manage their password with Google. Signing out ends your Data Genie session.',
+          'When Google is enabled, choose Sign up with Google to create an account. On the hosted site, confirm the six-digit Data Genie email code sent to the address you selected in Google. Returning Google users choose Continue with Google to sign in directly. If you already have a Data Genie password account with that email, enter that address and your Data Genie password on the log-in page, then select Log in. To reset your password, select Forgot password next to the Password field. Enter the same email address and select Send reset instructions. Google linking is unavailable in Account & preferences. Google-only accounts manage their password with Google. Signing out ends your Data Genie session.',
         answer: (
           <>
             <p>
               When Google is enabled, choose <strong>Sign up with Google</strong> to create an
-              account or <strong>Continue with Google</strong> to log in. Email and password login
-              stays available.
+              account. On the hosted site, enter the six-digit Data Genie code sent to the address
+              you selected in Google. Returning users choose <strong>Continue with Google</strong>{' '}
+              to sign in directly.
             </p>
             <p>
               If you already have a Data Genie account with the email you selected in Google, enter
@@ -1000,14 +1005,14 @@ export const faqGroups = [
       {
         question: 'How do signup verification codes work?',
         search:
-          'Sign up email code Blueray Inc. six digits five minutes three attempts resend sixty seconds account created only after verification.',
+          'Hosted first-time email and Google signup both require a six-digit Data Genie email code. The code expires in five minutes, allows three incorrect attempts, and can be resent after sixty seconds. Account creation follows verification. Returning users sign in directly. For an existing password account, choose Forgot password to reset the password.',
         answer: (
           <p>
-            On the hosted site, sign up and enter the six-digit code from Blueray Inc. It expires in
-            five minutes and allows three incorrect attempts. A replacement code invalidates the old
-            one; resends have a one-minute cooldown and rate limits. Your account is created only
-            after verification. Check spam if the message is missing. Existing accounts can still
-            log in. Signup verification does not reset passwords.
+            On the hosted site, both signup methods require a six-digit email code from Data Genie
+            before account creation. The code expires in five minutes and allows three incorrect
+            attempts. Resend after one minute to get a new code. Use the newest code and check spam
+            if the message is missing. Existing users can sign in directly. Use{' '}
+            <strong>Forgot password?</strong> to reset an existing Data Genie password.
           </p>
         ),
       },

@@ -17,13 +17,15 @@ export function VerifySignup({ initial, onVerified, onRestart, showHeading = tru
   }, []);
   const remaining = Math.max(0, Math.ceil(challenge.expires_at - now / 1000));
   const resendWait = Math.max(0, remaining - 240);
+  const googleSignup = challenge.challenge === undefined;
+  const proof = googleSignup ? {} : { challenge: challenge.challenge };
   async function verify(event) {
     event.preventDefault();
     if (busy || !remaining) return;
     setBusy(true);
     setError('');
     try {
-      const result = await authenticate('verify-email', { challenge: challenge.challenge, code });
+      const result = await authenticate('verify-email', { ...proof, code });
       if (result?.sign_in_required) {
         setSignInMessage(result.message);
         setBusy(false);
@@ -43,7 +45,7 @@ export function VerifySignup({ initial, onVerified, onRestart, showHeading = tru
       setChallenge(
         await api('/api/auth/verification/resend', {
           method: 'POST',
-          body: { challenge: challenge.challenge },
+          body: proof,
         }),
       );
       setCode('');
@@ -75,9 +77,11 @@ export function VerifySignup({ initial, onVerified, onRestart, showHeading = tru
       <p>
         Enter the code sent to <strong>{challenge.email}</strong>.
       </p>
-      <p className="small muted">
-        Already have an account? This check will guide you to login or password reset.
-      </p>
+      {!googleSignup && (
+        <p className="small muted">
+          Already have an account? This check will guide you to login or password reset.
+        </p>
+      )}
       <label>
         Verification code
         <input
@@ -116,7 +120,7 @@ export function VerifySignup({ initial, onVerified, onRestart, showHeading = tru
           {resendWait ? `Resend in ${resendWait}s` : 'Send a new code'}
         </button>
         <button className="text-button" type="button" disabled={busy} onClick={onRestart}>
-          Use different details
+          {googleSignup ? 'Restart sign-up' : 'Use different details'}
         </button>
       </div>
     </form>

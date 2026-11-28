@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 
-from backend import authentication, cloud_state, google_auth, server, workbench, wsgi
+from backend import authentication, cloud_state, google_auth, server, signup_verification, workbench, wsgi
 from tests.test_http import HttpHarness, QuietHandler, Socket
 
 
@@ -18,6 +18,10 @@ CONFIG = {
 IDENTITY = {"issuer": "https://accounts.google.com",
             "subject": "google-subject", "email": "google@example.com",
             "first_name": "Google", "last_name": "Reader", "email_verified": True, "email_authoritative": True}
+SIGNUP_COOKIE = "data_genie_google_signup"
+SIGNUP_STATUS = "/api/auth/google/signup-verification"
+VERIFY_EMAIL = "/api/auth/verify-email"
+RESEND = "/api/auth/verification/resend"
 
 
 class GoogleHttpTests(HttpHarness, unittest.TestCase):
@@ -32,6 +36,7 @@ class GoogleHttpTests(HttpHarness, unittest.TestCase):
                      "genie_config": [CONFIG["client_id"], CONFIG["redirect_uri"]]}
         self.begin = patch.object(google_auth, "begin", return_value=self.flow).start()
         self.finish = patch.object(google_auth, "finish", return_value=IDENTITY).start()
+        self.delivery = patch.object(signup_verification, "send_code").start()
         self.addCleanup(patch.stopall)
 
     def oauth(self, method, path, payload=None, *, cookie=None, headers=None):
@@ -58,17 +63,23 @@ class GoogleHttpTests(HttpHarness, unittest.TestCase):
                 self.cookies_out.append(value.strip())
         return int(head.split(b" ")[1]), headers_out, json.loads(body) if body else None
 
-    def start(self):
-        status, headers, _ = self.oauth("GET", "/api/auth/google/start")
+    def start(self, *, request_headers=None):
+        status, headers, _ = self.oauth("GET", "/api/auth/google/start", headers=request_headers)
         self.assertEqual(status, 303)
         self.assertTrue(headers["location"].startswith("https://accounts.google.com/"))
         self.assertIn("SameSite=Lax", self.cookies_out[0])
         self.assertIn("HttpOnly", self.cookies_out[0])
         return google_auth.COOKIE_NAME + "=" + self.jar[google_auth.COOKIE_NAME].value
 
-    def callback(self, cookie, state="a-valid-state", **query):
+    def callback(self, cookie, state="a-valid-state", *, request_headers=None, **query):
         return self.oauth("GET", google_auth.CALLBACK_PATH + "?" + urlencode(
-            {"code": "authorization-code", "state": state, **query}), cookie=cookie)
+            {"code": "authorization-code", "state": state, **query}), cookie=cookie, headers=request_headers)
+
+    def start_google_signup_verification(self):
+        self.jar.clear()
+        status, headers, _ = self.callback(self.start())
+        self.assertEqual((status, headers["location"]), (303, "/signup?google_verification=1"))
+        return f"{SIGNUP_COOKIE}={self.jar[SIGNUP_COOKIE].value}"
 
     def test_discovery_is_public_disabled_config_preserves_local_login(self):
         self.assertEqual(self.oauth("GET", "/api/auth/providers", cookie="")[2], {"google": {"enabled": True}})
@@ -79,7 +90,8 @@ class GoogleHttpTests(HttpHarness, unittest.TestCase):
 
     def test_start_callback_creates_normal_app_login_and_consumes_flow(self):
         browser = self.start()
-        self.assertEqual(self.callback(browser)[1]["location"], "/databases")
+        self.assertEqual(self.callback(browser)[1]["location"], "/signin")
+        self.delivery.assert_not_called()
         self.assertEqual(len(self.cookies_out), 2)
         self.assertIn("SameSite=Strict", self.cookies_out[0])
         self.assertIn("Max-Age=0", self.cookies_out[1])
@@ -93,6 +105,103 @@ class GoogleHttpTests(HttpHarness, unittest.TestCase):
         with workbench.get_repository()._connection() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM google_auth_flows").fetchone()[0], 0)
 
+    def test_first_google_signup_waits_for_email_code_in_the_same_browser(self):
+        self.assertEqual(self.oauth("GET", SIGNUP_STATUS, cookie="")[0], 404)
+        with patch.object(signup_verification, "required", return_value=True):
+            pending_cookie = self.start_google_signup_verification()
+            cookie = self.jar[SIGNUP_COOKIE]
+            self.assertTrue(cookie["httponly"])
+            self.assertEqual((cookie["path"], cookie["samesite"]), ("/api/auth", "Strict"))
+            self.assertNotIn(authentication.COOKIE_NAME, self.jar)
+            self.delivery.assert_called_once()
+            email, code = self.delivery.call_args.args
+            self.assertEqual(email, IDENTITY["email"])
+            self.assertRegex(code, r"^\d{6}$")
+
+            with workbench.get_repository()._connection() as connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM accounts").fetchone()[0], 1)
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM google_identities").fetchone()[0], 0)
+            self.assertEqual(self.oauth("GET", "/api/auth/session")[2], {"user": None})
+
+            status, headers, pending = self.oauth("GET", SIGNUP_STATUS)
+            self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
+            self.assertEqual(set(pending), {"verification_required", "email", "expires_at"})
+            self.assertTrue(pending["verification_required"])
+            self.assertEqual(pending["email"], email)
+            self.assertGreater(pending["expires_at"], time.time())
+
+            self.assertEqual(self.request("POST", VERIFY_EMAIL, {"code": code}, extra_headers={"Cookie": ""})[0], 400)
+            self.assertEqual(self.request("POST", VERIFY_EMAIL, {
+                "code": code, "challenge": cookie.value,
+            }, extra_headers={"Cookie": ""})[0], 400)
+            wrong_code = "000000" if code != "000000" else "111111"
+            self.assertEqual(self.oauth("POST", VERIFY_EMAIL, {"code": wrong_code})[0], 400)
+            self.assertNotIn(authentication.COOKIE_NAME, self.jar)
+            status, _, verified = self.oauth("POST", VERIFY_EMAIL, {"code": code})
+            self.assertEqual(status, 200)
+            self.assertTrue(verified["user"]["google_linked"])
+            self.assertTrue(verified["user"]["walkthrough_pending"])
+            self.assertFalse(verified["user"]["password_enabled"])
+            self.assertEqual(verified["user"]["email"], email)
+            self.assertEqual(self.oauth("GET", "/api/auth/session")[2]["user"], verified["user"])
+            self.assertEqual(self.oauth("GET", SIGNUP_STATUS, cookie=pending_cookie)[0], 404)
+            self.assertEqual(self.oauth("POST", VERIFY_EMAIL, {"code": code}, cookie=pending_cookie)[0], 400)
+
+    def test_google_signup_resend_rotates_the_browser_cookie_and_code(self):
+        with patch.object(signup_verification, "required", return_value=True), \
+                patch.object(signup_verification.secrets, "randbelow", side_effect=[123456, 654321]):
+            initial_cookie = self.start_google_signup_verification()
+            self.assertEqual(self.oauth("POST", RESEND, {})[0], 429)
+            self.delivery.assert_called_once_with(IDENTITY["email"], "123456")
+            with workbench.get_repository()._connection(write=True) as connection:
+                connection.execute("UPDATE signup_verifications SET expires_at=expires_at-61")
+
+            status, _, replacement = self.oauth("POST", RESEND, {})
+            self.assertEqual(status, 202)
+            self.assertEqual(set(replacement), {"verification_required", "email", "expires_at"})
+            self.assertEqual(replacement["email"], IDENTITY["email"])
+            self.assertNotEqual(f"{SIGNUP_COOKIE}={self.jar[SIGNUP_COOKIE].value}", initial_cookie)
+            self.assertEqual(self.delivery.call_count, 2)
+            self.delivery.assert_called_with(IDENTITY["email"], "654321")
+            self.assertEqual(self.oauth("GET", SIGNUP_STATUS, cookie=initial_cookie)[0], 404)
+            self.assertEqual(self.oauth("POST", VERIFY_EMAIL, {"code": "123456"})[0], 400)
+            self.assertEqual(self.oauth("POST", VERIFY_EMAIL, {"code": "654321"})[0], 200)
+
+    def test_google_signup_expired_code_cannot_create_a_login(self):
+        with patch.object(signup_verification, "required", return_value=True):
+            pending_cookie = self.start_google_signup_verification()
+            with workbench.get_repository()._connection(write=True) as connection:
+                connection.execute("UPDATE signup_verifications SET expires_at=0")
+            self.assertEqual(self.oauth("GET", SIGNUP_STATUS, cookie=pending_cookie)[0], 404)
+            code = self.delivery.call_args.args[1]
+            self.assertEqual(self.oauth("POST", VERIFY_EMAIL, {"code": code}, cookie=pending_cookie)[0], 400)
+            self.assertNotIn(authentication.COOKIE_NAME, self.jar)
+            with workbench.get_repository()._connection() as connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM google_identities").fetchone()[0], 0)
+
+    def test_google_signup_delivery_failure_leaves_no_account_or_pending_code(self):
+        self.jar.clear()
+        self.delivery.side_effect = ValueError("fixture delivery failure")
+        with patch.object(signup_verification, "required", return_value=True):
+            status, headers, _ = self.callback(self.start())
+            self.assertEqual(status, 303)
+            self.assertTrue(headers["location"].endswith("?google_error=verification_unavailable"))
+            self.assertNotIn("fixture", headers["location"])
+            self.delivery.assert_called_once()
+        self.assertNotIn(authentication.COOKIE_NAME, self.jar)
+        self.assertEqual(self.oauth("GET", SIGNUP_STATUS)[0], 404)
+        with workbench.get_repository()._connection() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM accounts").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM signup_verifications").fetchone()[0], 0)
+
+    def test_returning_google_user_signs_in_without_a_new_email_code(self):
+        existing = authentication.Accounts(workbench.get_repository()).google_login(IDENTITY)
+        self.jar.clear()
+        with patch.object(signup_verification, "required", return_value=True):
+            self.assertEqual(self.callback(self.start())[1]["location"], "/signin")
+            self.delivery.assert_not_called()
+            self.assertEqual(self.oauth("GET", "/api/auth/session")[2]["user"], existing)
+
     def test_forged_state_missing_cookie_and_duplicate_query_cannot_log_in(self):
         browser = self.start()
         self.assertIn("invalid", self.callback(browser, state="wrong")[1]["location"])
@@ -100,7 +209,7 @@ class GoogleHttpTests(HttpHarness, unittest.TestCase):
         self.assertIn("invalid", self.oauth("GET", google_auth.CALLBACK_PATH + "?state=a-valid-state&state=duplicate&code=x", cookie=browser)[1]["location"])
         self.finish.assert_not_called()
         # The wrong-state request did not consume the real flow.
-        self.assertEqual(self.callback(browser)[1]["location"], "/databases")
+        self.assertEqual(self.callback(browser)[1]["location"], "/signin")
 
     def test_expired_and_cancelled_flows_do_not_create_a_login(self):
         browser = self.start()
@@ -152,10 +261,16 @@ class GoogleHttpTests(HttpHarness, unittest.TestCase):
                                     headers={"Origin": "https://other.test"})[0], 403)
 
     def test_cookie_secure_and_local_request_logging_never_records_codes(self):
+        self.jar.clear()
         with patch.object(server.settings, "public_url", return_value="https://genie.test"), \
                 patch.object(google_auth, "configuration", return_value={**CONFIG, "redirect_uri": "https://genie.test" + google_auth.CALLBACK_PATH}):
-            self.oauth("GET", "/api/auth/google/start", headers={"Host": "genie.test"})
+            request_headers = {"Host": "genie.test"}
+            browser = self.start(request_headers=request_headers)
             self.assertIn("Secure", self.cookies_out[0])
+            self.assertEqual(self.callback(browser, request_headers=request_headers)[1]["location"],
+                             "/signup?google_verification=1")
+            self.assertTrue(self.jar[SIGNUP_COOKIE]["secure"])
+            self.assertNotIn(authentication.COOKIE_NAME, self.jar)
         handler = server.Handler.__new__(server.Handler)
         handler.path, handler.command, handler.request_version = google_auth.CALLBACK_PATH + "?code=private&state=private", "GET", "HTTP/1.1"
         with patch.object(handler, "log_message") as log:
