@@ -368,9 +368,6 @@ body:has(.query-workspace) .help-chat-trigger {
   cursor: default;
 }
 @media (max-width: 850px) {
-  body:has(.workspace-page .tabs) .help-chat-trigger {
-    bottom: calc(76px + env(safe-area-inset-bottom));
-  }
   body:has(.query-workspace) {
     --help-chat-width: 48px;
   }
@@ -379,6 +376,11 @@ body:has(.query-workspace) .help-chat-trigger {
   }
   body:has(.query-workspace) .help-chat-trigger-label {
     display: none;
+  }
+}
+@media (max-width: 620px) {
+  body:has(.workspace-page .tabs) .help-chat-trigger {
+    bottom: calc(76px + env(safe-area-inset-bottom));
   }
 }
 @media (max-width: 480px) {
