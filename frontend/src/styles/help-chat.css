@@ -1,6 +1,6 @@
 .help-chat-trigger {
   position: fixed;
-  right: max(20px, env(safe-area-inset-right));
+  right: var(--help-chat-right, max(20px, env(safe-area-inset-right)));
   bottom: calc(20px + env(safe-area-inset-bottom));
   z-index: 60;
   display: flex;
@@ -77,8 +77,19 @@
   border-bottom: 1.5px solid currentColor;
   border-radius: 0 0 7px 7px;
 }
+body:has(.query-workspace) {
+  --help-chat-right: max(20px, env(safe-area-inset-right));
+  --help-chat-width: 100px;
+}
 body:has(.query-workspace) .help-chat-trigger {
-  bottom: calc(min(152px, 28dvh) + env(safe-area-inset-bottom));
+  width: var(--help-chat-width);
+}
+/* Leave room beside the sticky editor for the fixed Help button. */
+.workspace-page .query-workspace .composer {
+  margin-right: max(
+    0px,
+    calc(var(--help-chat-right) + var(--help-chat-width) + 8px - var(--query-content-inset))
+  );
 }
 .help-chat-panel {
   position: fixed;
@@ -360,11 +371,20 @@ body:has(.query-workspace) .help-chat-trigger {
   body:has(.workspace-page .tabs) .help-chat-trigger {
     bottom: calc(76px + env(safe-area-inset-bottom));
   }
+  body:has(.query-workspace) {
+    --help-chat-width: 48px;
+  }
   body:has(.query-workspace) .help-chat-trigger {
-    bottom: calc(min(206px, 38dvh) + env(safe-area-inset-bottom));
+    padding-inline: 5px;
+  }
+  body:has(.query-workspace) .help-chat-trigger-label {
+    display: none;
   }
 }
 @media (max-width: 480px) {
+  body:has(.query-workspace) {
+    --help-chat-right: max(12px, env(safe-area-inset-right));
+  }
   .help-chat-trigger {
     right: max(12px, env(safe-area-inset-right));
     padding-inline: 5px;
