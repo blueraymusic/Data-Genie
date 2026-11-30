@@ -357,11 +357,6 @@
     min-height: 0;
     padding: 24px;
   }
-  .workspace-page .workspace-settings {
-    margin-top: 8px;
-    padding-top: 8px;
-    flex: none;
-  }
   .workspace-page .workspace-person-heading {
     margin-bottom: 24px;
   }
@@ -572,11 +567,6 @@
   }
   .workspace-page .workspace-section-tabs button small {
     display: none;
-  }
-  .workspace-page .workspace-settings {
-    margin-top: 8px;
-    padding-top: 8px;
-    flex: none;
   }
   .workspace-page .workspace-main:has(.workspace-people-tab),
   .workspace-page .workspace-main:has(.workspace-reports) {

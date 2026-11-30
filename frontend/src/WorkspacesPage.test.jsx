@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import WorkspacesPage from './pages/WorkspacesPage';
 import { captureWorkspaceInvitation, readWorkspaceInvitation } from './lib/workspaceInvites';
@@ -582,6 +582,76 @@ it('opens people and invitation management directly from the workspace header', 
   expect(screen.getByRole('group', { name: 'Workspace members' })).toBeTruthy();
   expect(screen.getByText('1 pending')).toBeTruthy();
   expect(screen.getByText(/Invite teammates & set permissions/)).toBeTruthy();
+});
+
+it('updates the open sharing dialog when an invitation has been accepted', async () => {
+  const events = userEvent.setup();
+  const now = Math.floor(Date.now() / 1000);
+  const pending = { ...invitation, expires_at: now + 3600 };
+  const workbench = fixture('owner', [], { pendingInvitations: [pending] });
+  const readWorkspace = fetch.getMockImplementation();
+  let accepted = false;
+  fetch.mockImplementation(async (path, options) => {
+    const original = await readWorkspace(path, options);
+    if (!accepted || path !== '/api/workspaces/team' || options.method !== 'GET') return original;
+    const details = await original.json();
+    return response({
+      ...details,
+      members: [
+        ...details.members,
+        {
+          account_id: 4,
+          first_name: 'New',
+          last_name: 'Teammate',
+          email: pending.email,
+          role: pending.role,
+        },
+      ],
+      invitations: [
+        { ...pending, accepted_at: now },
+        { ...pending, invitation_id: 'revoked', email: 'revoked@example.test', revoked_at: now },
+        {
+          ...pending,
+          invitation_id: 'expired',
+          email: 'expired@example.test',
+          expires_at: now - 1,
+        },
+      ],
+    });
+  });
+  render(<WorkspacesPage workbench={workbench} />);
+  await openPeople(events);
+  const dialog = screen.getByRole('dialog', { name: 'People & access' });
+  const sharing = within(dialog);
+  await peoplePanel(events, /Invitations.*1 pending/);
+  await events.click(sharing.getByRole('button', { name: '1 pending', exact: true }));
+  expect(sharing.getByText(pending.email)).toBeTruthy();
+
+  accepted = true;
+  await act(async () => window.dispatchEvent(new Event('focus')));
+
+  expect(await sharing.findByText(/No pending invitations/)).toBeTruthy();
+  expect(screen.getByRole('dialog', { name: 'People & access' })).toBe(dialog);
+  expect(sharing.getByRole('button', { name: 'Invitations', exact: true })).toBeTruthy();
+  expect(sharing.queryByRole('button', { name: 'Revoke invitation' })).toBeNull();
+  await peoplePanel(events, 'Database access');
+  await events.click(sharing.getByRole('combobox', { name: 'Select a person' }));
+  expect(sharing.getByRole('option', { name: /New Teammate.*guest@example.test/ })).toBeTruthy();
+  expect(fetch.mock.calls.every(([, options]) => options.method === 'GET')).toBe(true);
+});
+
+it('opens both workspace settings dialogs from the page footer below the workspace layout', async () => {
+  const events = userEvent.setup();
+  const { container } = render(<WorkspacesPage workbench={fixture()} />);
+  const footer = (await screen.findByText('Workspace settings')).closest('footer');
+  expect(footer).toBe(container.querySelector('.workspaces-page > .workspace-layout + footer'));
+  const settings = within(footer);
+
+  await events.click(settings.getByRole('button', { name: 'Transfer ownership' }));
+  const transfer = screen.getByRole('dialog', { name: 'Transfer workspace ownership' });
+  await events.click(within(transfer).getByRole('button', { name: 'Keep ownership' }));
+  await events.click(settings.getByRole('button', { name: 'Delete workspace' }));
+  expect(screen.getByRole('dialog', { name: 'Delete workspace' })).toBeTruthy();
 });
 
 it('requires an exact workspace name before deletion and preserves databases in personal', async () => {

@@ -70,6 +70,12 @@ export default function WorkspacesPage({ workbench, onOpened, initialWorkspaceId
   const databases = (details?.databases || []).filter(
     (database) => owner || database.permissions?.read === true,
   );
+  const now = Date.now();
+  const pendingInvitations = (details?.invitations || []).filter((invitation) => {
+    const { accepted_at, revoked_at, expires_at } = invitation;
+    const expires = typeof expires_at === 'number' ? expires_at * 1000 : Date.parse(expires_at);
+    return accepted_at == null && revoked_at == null && expires > now;
+  });
   const databaseCollection = useDatabaseCollection(databases, teams.selected);
   const focusSection = useRef(false);
   useEffect(() => {
@@ -475,8 +481,8 @@ export default function WorkspacesPage({ workbench, onOpened, initialWorkspaceId
                     <span>{(details.members || []).length}</span>
                     <small>
                       Invite teammates &amp; set permissions
-                      {details.invitations?.length
-                        ? ' · ' + details.invitations.length + ' pending'
+                      {pendingInvitations.length
+                        ? ' · ' + pendingInvitations.length + ' pending'
                         : ''}
                     </small>
                   </button>
@@ -633,30 +639,6 @@ export default function WorkspacesPage({ workbench, onOpened, initialWorkspaceId
                   )}
                 </section>
               ) : null}
-              {owner && !workspace.personal && (
-                <footer className="workspace-settings">
-                  <p className="small muted">Workspace settings</p>
-                  <WorkspaceOwnership
-                    key={workspace.workspace_id}
-                    workspace={workspace}
-                    members={details.members || []}
-                    disabled={disabled}
-                    onChanged={teams.refresh}
-                    onInvite={() => selectTab('people')}
-                  />
-                  <button
-                    className="text-button workspace-remove"
-                    disabled={disabled}
-                    onClick={() => {
-                      teams.setError('');
-                      setDeleteName('');
-                      setModal('delete');
-                    }}
-                  >
-                    Delete workspace
-                  </button>
-                </footer>
-              )}
             </>
           )}
           {!teams.loading && !teams.detailsLoading && !currentName && (
@@ -667,6 +649,31 @@ export default function WorkspacesPage({ workbench, onOpened, initialWorkspaceId
           )}
         </div>
       </div>
+      {owner && !workspace.personal && !teams.detailsLoading && (
+        <footer className="workspace-settings">
+          <p className="small muted">Workspace settings</p>
+          <WorkspaceOwnership
+            key={workspace.workspace_id}
+            workspace={workspace}
+            members={details.members || []}
+            disabled={disabled}
+            onChanged={teams.refresh}
+            onInvite={() => selectTab('people')}
+          />
+          <button
+            type="button"
+            className="text-button workspace-remove"
+            disabled={disabled}
+            onClick={() => {
+              teams.setError('');
+              setDeleteName('');
+              setModal('delete');
+            }}
+          >
+            Delete workspace
+          </button>
+        </footer>
+      )}
       {modal === 'people' && workspace && owner && !workspace.personal && (
         <WorkspaceDialog
           title="People & access"
@@ -702,9 +709,9 @@ export default function WorkspacesPage({ workbench, onOpened, initialWorkspaceId
                   onClick={() => setPeoplePanel(key)}
                 >
                   {label}
-                  {key === 'invitations' && details.invitations?.length > 0 && (
+                  {key === 'invitations' && pendingInvitations.length > 0 && (
                     <span className="people-pending-count">
-                      {details.invitations.length} pending
+                      {pendingInvitations.length} pending
                     </span>
                   )}
                 </button>
@@ -723,7 +730,7 @@ export default function WorkspacesPage({ workbench, onOpened, initialWorkspaceId
                 inline
                 draft={invitationDraft}
                 setDraft={setInvitationDraft}
-                invitations={details.invitations || []}
+                invitations={pendingInvitations}
                 disabled={disabled}
                 onAction={action}
                 onError={teams.setError}

@@ -53,6 +53,19 @@
   height: auto;
   min-height: auto;
 }
+.workspace-page .personal-content:has(.workspaces-page > .workspace-settings),
+.workspace-page .workspaces-page:has(> .workspace-settings) {
+  display: flex;
+  flex-direction: column;
+}
+.workspace-page .workspaces-page:has(> .workspace-settings) {
+  flex: 1 0 auto;
+  /* Keep footer actions above the floating Help button. */
+  padding-bottom: 44px;
+}
+.workspace-page .workspaces-page:has(> .workspace-settings) > .workspace-layout {
+  flex: 1 0 auto;
+}
 .workspace-page .workspace-main,
 .workspace-page .workspace-main:has(.workspace-people-tab),
 .workspace-page .workspace-main:has(.workspace-reports) {

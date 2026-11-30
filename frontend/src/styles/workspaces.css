@@ -604,9 +604,6 @@
 .workspace-page .workspace-people-tab > .workspace-section + .workspace-section {
   border-top: 0;
 }
-.workspace-page .workspace-people-tab + .workspace-settings {
-  border-top: 0;
-}
 .workspace-page .workspace-invite-form,
 .workspace-page .workspace-attach,
 .workspace-page .workspace-invitation,
@@ -1027,11 +1024,12 @@
 }
 .workspace-page .workspace-settings {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 20px;
-  padding-top: 20px;
-  margin-top: 10px;
+  gap: 8px 20px;
+  padding-top: 8px;
+  margin-top: 16px;
   border-top: 1px solid var(--rule);
 }
 .workspace-page .workspace-settings > p {
@@ -1040,6 +1038,9 @@
 }
 .workspace-page .workspace-settings > button {
   font-size: 11px;
+}
+.workspace-page .workspace-settings button.text-button {
+  min-height: 44px;
 }
 .workspace-page .workspace-delete-form > ul {
   margin: 0 0 24px;
@@ -1056,6 +1057,9 @@
   overflow-wrap: anywhere;
 }
 @media (max-width: 460px) {
+  .workspace-page .workspace-settings > p {
+    flex-basis: 100%;
+  }
   .workspace-page .workspace-selected-heading {
     flex-wrap: wrap;
   }
