@@ -36,18 +36,30 @@ _version = None
 _store_identity = None
 
 
-def log_failure(stage, work_started, error):
-    """Keep SQL diagnostics useful without recording credentials or user data."""
-    types, codes, seen = [], set(), set()
+def failure_chain(error):
+    """Inspect driver causes without parsing potentially sensitive error text."""
+    seen = set()
     current = error
-    while current is not None and id(current) not in seen and len(types) < 4:
+    while current is not None and id(current) not in seen and len(seen) < 4:
         seen.add(id(current))
-        types.append(type(current).__name__)
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def sql_error_codes(error):
+    codes = set()
+    for current in failure_chain(error):
         for name in ("msg_no", "number"):
             code = getattr(current, name, None)
             if type(code) is int and code > 0:
                 codes.add(code)
-        current = current.__cause__ or current.__context__
+    return codes
+
+
+def log_failure(stage, work_started, error):
+    """Keep SQL diagnostics useful without recording credentials or user data."""
+    types = [type(current).__name__ for current in failure_chain(error)]
+    codes = sql_error_codes(error)
     logging.getLogger(__name__).error(
         "Cloud state failure stage=%s work_started=%s error_types=%s sql_codes=%s",
         stage, work_started, ",".join(types), ",".join(str(code) for code in sorted(codes)) or "none",
@@ -71,14 +83,22 @@ def scratch_root(root):
     marker.touch(mode=0o600, exist_ok=True)
 
 
-def snapshot(root):
-    """Bound both the expanded and encoded data, including repository history."""
+def state_files(root):
     scratch_root(root)
-    files = sorted(path for path in root.rglob("*") if path.is_file())
-    if len(files) > MAX_STATE_FILES or any(path.is_symlink() for path in root.rglob("*")):
+    paths = list(root.rglob("*"))
+    if any(path.is_symlink() for path in paths):
+        raise StateLimit("The free workspace file limit has been reached.")
+    files = sorted(path for path in paths if path.is_file())
+    if len(files) > MAX_STATE_FILES:
         raise StateLimit("The free workspace file limit has been reached.")
     if sum(path.stat().st_size for path in files) > MAX_STATE_BYTES:
         raise StateLimit("The free workspace storage limit has been reached. Download data before adding more.")
+    return files
+
+
+def snapshot(root):
+    """Bound both the expanded and encoded data, including repository history."""
+    files = state_files(root)
     output = BytesIO()
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for path in files:
@@ -134,7 +154,10 @@ def connect():
         server=host, database=settings.value("GENIE_SQL_DATABASE"),
         user=settings.value("GENIE_SQL_USER"), password=settings.value("GENIE_SQL_PASSWORD"),
         cafile=certifi.where(), validate_host=True, enc_login_only=False,
-        login_timeout=60, timeout=180, autocommit=False,
+        # A paused/free-quota database otherwise gets retried for a full minute.
+        # Bound connection setup, leaving statement/write acknowledgement timeouts
+        # unchanged. The browser can offer an explicit safe connection retry.
+        login_timeout=6, disable_connect_retry=True, timeout=180, autocommit=False,
     )
 
 
@@ -143,6 +166,19 @@ def binary_payload(payload):
     # explicitly binary, including snapshots larger than 8,000 bytes.
     from pytds import Binary
     return Binary(payload)
+
+
+def _discard_failed_transaction(connection, root, previous, loaded, work_started):
+    if connection is not None:
+        try:
+            connection.rollback()
+        except Exception as error:
+            log_failure("rollback", work_started, error)
+    if loaded and work_started:
+        try:
+            restore(root, previous)
+        except Exception as error:
+            log_failure("restore_after_failure", work_started, error)
 
 
 @contextmanager
@@ -186,45 +222,43 @@ def transaction():
             work_started = True
             yield
             stage = "snapshot"
-            current = snapshot(root)
             changed = before != fingerprint(root)
             if changed:
+                current = snapshot(root)
                 stage = "persist"
                 cursor.execute("UPDATE dbo.data_genie_state SET revision=revision+1,payload=%s WHERE id=1", (binary_payload(current),))
             stage = "commit"
             connection.commit()
             _version = revision + int(changed)
         except StateUnavailable:
-            if loaded and work_started:
-                restore(root, previous)
             _version = None
-            if connection is not None:
-                connection.rollback()
+            _discard_failed_transaction(connection, root, previous, loaded, work_started)
             raise
         except Exception as error:
             log_failure(stage, work_started, error)
             _version = None
-            if connection is not None:
-                try:
-                    connection.rollback()
-                except Exception:
-                    pass
-                # Discard scratch state. A fresh transaction reloads the committed
-                # revision, including the case where commit acknowledgement was lost.
-                if loaded and work_started:
-                    restore(root, previous)
-            message = ("Cloud storage is temporarily unavailable. No request was run. Try again in a moment."
-                       if not work_started else
-                       "Data Genie could not confirm that the result was saved. Check History before retrying a change.")
+            _discard_failed_transaction(connection, root, previous, loaded, work_started)
+            if work_started:
+                message = "Data Genie could not confirm that the result was saved. Check History before retrying a change."
+            elif 42119 in sql_error_codes(error):
+                message = ("The site's database is paused because its monthly allowance has been used. "
+                           "No request was run. The site owner needs to restore storage access.")
+            else:
+                message = "Cloud storage is temporarily unavailable. No request was run. Try again in a moment."
             raise StateUnavailable(message, retry_safe=not work_started) from None
         finally:
             if connection is not None:
-                connection.close()
+                try:
+                    connection.close()
+                except Exception as error:
+                    # Connection cleanup cannot change an acknowledged commit
+                    # or the failure already being reported to the caller.
+                    log_failure("close", work_started, error)
 
 
 def fingerprint(root):
     digest = hashlib.sha256()
-    for path in sorted(item for item in root.rglob("*") if item.is_file()):
+    for path in state_files(root):
         digest.update(path.relative_to(root).as_posix().encode())
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.digest()

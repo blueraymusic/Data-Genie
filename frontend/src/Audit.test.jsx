@@ -118,7 +118,7 @@ it('stops the History loading state on failure and clears the error after retry'
   let reads = 0;
   fetch.mockImplementation((url, options) =>
     url.startsWith('/api/history?')
-      ? ++reads === 1
+      ? ++reads <= 2
         ? response({ error: 'History temporarily unavailable' }, 503)
         : response({ requests: [] })
       : base(url, options),
@@ -140,7 +140,7 @@ it('stops Structure loading on an error and recovers on refresh', async () => {
   let reads = 0;
   fetch.mockImplementation((url, options) =>
     url === '/api/schema'
-      ? ++reads === 1
+      ? ++reads <= 2
         ? response({ error: 'Database is offline' }, 503)
         : response({ tables: [] })
       : base(url, options),
@@ -222,7 +222,7 @@ it('does not crash on a malformed URL fragment', async () => {
   render(<App />);
   expect(
     await screen.findByRole('heading', {
-      name: 'Ask your database in plain English.',
+      name: 'Your data. Your agents. Your approval.',
       exact: true,
     }),
   ).toBeTruthy();
