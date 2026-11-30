@@ -43,6 +43,11 @@
   font-size: 15px;
   line-height: 1.65;
 }
+.workspace-page .entry-gate .gate-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
 .workspace-page .entry-gate .auth-switch {
   gap: 28px;
   margin: 0 0 28px;

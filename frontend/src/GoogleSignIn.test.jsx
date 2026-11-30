@@ -281,7 +281,7 @@ describe('first-time Google sign-up verification', () => {
     fetch.mockImplementation((path) => {
       if (path !== '/api/auth/google/signup-verification')
         return response({ google: { enabled: true } });
-      if (++attempts === 1) return response({ error: 'Unavailable' }, 503);
+      if (++attempts <= 2) return response({ error: 'Unavailable' }, 503);
       return response({
         verification_required: true,
         email: 'google@example.test',
@@ -297,7 +297,7 @@ describe('first-time Google sign-up verification', () => {
       .setup()
       .click(await screen.findByRole('button', { name: 'Retry verification' }));
     expect(await screen.findByLabelText('Verification code')).toBeTruthy();
-    expect(attempts).toBe(2);
+    expect(attempts).toBe(3);
     expect(fetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
   });
 });

@@ -27,6 +27,67 @@ it('explains how to recover when the Data Genie server cannot be reached', async
     recovery: 'restart_server',
     message: expect.stringContaining('npm start'),
   });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('retries a read once when the gateway returns an HTML error', async () => {
+  fetch.mockResolvedValueOnce({
+    ok: false,
+    status: 502,
+    json: async () => {
+      throw new SyntaxError('Expected JSON');
+    },
+  });
+  fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ sessions: [] }) });
+  await expect(api('/api/sessions', { sessionId: 'saved-database' })).resolves.toEqual({
+    sessions: [],
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[1]).toEqual(fetch.mock.calls[0]);
+});
+
+it('does not replay failed writes or reads the server marked unsafe to retry', async () => {
+  fetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  await expect(api('/api/commands/confirm', { method: 'POST', body: {} })).rejects.toMatchObject({
+    code: 'app_unavailable',
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  fetch.mockResolvedValueOnce({
+    ok: false,
+    status: 503,
+    json: async () => ({ retry_safe: false, recovery: 'check_history' }),
+  });
+  await expect(api('/api/history')).rejects.toMatchObject({
+    status: 503,
+    recovery: 'check_history',
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('treats an unreadable success response to a write as an unknown outcome', async () => {
+  fetch.mockResolvedValue({
+    ok: true,
+    status: 200,
+    json: async () => {
+      throw new SyntaxError('Expected JSON');
+    },
+  });
+  await expect(
+    api('/api/commands/confirm', { method: 'POST', body: {} }),
+  ).rejects.not.toHaveProperty('status');
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('cancels a queued read retry when the caller aborts', async () => {
+  fetch.mockRejectedValue(new TypeError('Failed to fetch'));
+  const controller = new AbortController();
+  const cancelled = expect(
+    api('/api/sessions', { signal: controller.signal }),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  controller.abort();
+  await cancelled;
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 it('connects PostgreSQL with credentials masked and changes disabled by default', async () => {

@@ -57,7 +57,7 @@ export default function WorkspaceApp() {
   const { user, logout } = useAuth();
   const workbench = useWorkbench(user);
   const surface = useRef(null);
-  const tour = useWorkspaceWalkthrough(surface, !workbench.loading);
+  const tour = useWorkspaceWalkthrough(surface, !workbench.loading && !workbench.restoreError);
   return (
     <>
       <div className="walkthrough-surface" ref={surface} inert={tour.step ? true : undefined}>
@@ -214,6 +214,32 @@ function WorkspaceContent({ user, logout, liveWorkbench, tourStep }) {
     return (
       <AuthShell title="Opening your workspace." lead="Restoring your database and saved requests.">
         <p role="status">Loading…</p>
+      </AuthShell>
+    );
+  if (workbench.restoreError)
+    return (
+      <AuthShell
+        title="Couldn’t open your saved database."
+        lead="Retry to return to your workspace."
+      >
+        <p className="err" role="alert">
+          {workbench.restoreError}
+        </p>
+        <div className="gate-recovery-actions">
+          <button className="btn pri" type="button" onClick={workbench.retryRestore}>
+            Retry connection
+          </button>
+          <button
+            className="btn"
+            type="button"
+            onClick={() => {
+              workbench.skipRestore();
+              go('connect');
+            }}
+          >
+            Choose another database
+          </button>
+        </div>
       </AuthShell>
     );
   if (

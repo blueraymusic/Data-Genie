@@ -145,6 +145,49 @@ it('includes a stalled JSON body in the login deadline and ignores its late resu
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it('retains the saved database when the login endpoint returns an incomplete response', async () => {
+  rememberSession('saved-database');
+  fetch.mockImplementation(() => response({}));
+  renderAuth();
+  await settle();
+  expect(auth.user).toBeNull();
+  expect(auth.connectionError).toBe(true);
+  expect(savedSession()).toBe('saved-database');
+});
+
+it('recovers an initial login check after one temporary gateway error', async () => {
+  rememberSession('saved-database');
+  fetch
+    .mockImplementationOnce(() => response({}, 503))
+    .mockImplementationOnce(() => response({ user, csrf_token: 'current-token' }));
+  renderAuth();
+  await settle();
+  expect(auth.loading).toBe(true);
+  await advance(250);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(auth.loading).toBe(false);
+  expect(auth.user).toBe(user);
+  expect(auth.connectionError).toBe(false);
+  expect(savedSession()).toBe('saved-database');
+});
+
+it('bounds both attempts at checking the login to eight seconds', async () => {
+  const initial = deferred();
+  fetch.mockReturnValueOnce(initial.promise).mockReturnValueOnce(deferred().promise);
+  renderAuth();
+  await advance(7500);
+  await act(async () => {
+    initial.resolve(await response({}, 503));
+  });
+  await advance(499);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(auth.loading).toBe(true);
+  await advance(1);
+  expect(auth.loading).toBe(false);
+  expect(auth.connectionError).toBe(true);
+  expect(fetch.mock.calls[1][1].signal.aborted).toBe(true);
+});
+
 it('keeps the current account, token, saved session and draft when a background check times out', async () => {
   const delayed = deferred();
   let reads = 0;

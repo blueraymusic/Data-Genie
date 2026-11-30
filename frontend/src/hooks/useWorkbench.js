@@ -46,8 +46,11 @@ export function useWorkbench(user) {
   const [session, setSession] = useState(null),
     [feed, setFeed] = useState([]),
     [loading, setLoading] = useState(true),
+    [restoreError, setRestoreError] = useState(''),
+    [restoreAttempt, setRestoreAttempt] = useState(0),
     [busy, setBusy] = useState(false),
-    [message, setMessage] = useState('');
+    [message, setMessage] = useState(''),
+    [historyLoadError, setHistoryLoadError] = useState('');
   const [workingCommands, setWorkingCommands] = useState(new Set());
   const active = useRef(null),
     version = useRef(0),
@@ -61,7 +64,7 @@ export function useWorkbench(user) {
       (command) => command.requires_confirmation && command.status === 'pending',
     ),
   );
-  const adopt = useCallback(async (data) => {
+  const adopt = useCallback(async (data, signal) => {
     const revision = ++version.current,
       activityRevision = activity.current;
     seenHistory.current = null;
@@ -70,49 +73,82 @@ export function useWorkbench(user) {
     setSession(data);
     setFeed([]);
     setMessage('');
+    setHistoryLoadError('');
     if (!databaseAccess(data).canRead) return;
     try {
       const history = await api('/api/history?limit=50&include_pending=1', {
         sessionId: data.session_id,
+        signal,
       });
       if (version.current === revision && activity.current === activityRevision) {
         setFeed(restoredFeed(history, data.conversation_after || 0));
         seenHistory.current = { sessionId: data.session_id, revision: data.history_revision };
       }
     } catch (error) {
-      if (version.current === revision)
-        setMessage('The database is open, but History could not be loaded. ' + error.message);
+      if (
+        version.current === revision &&
+        activity.current === activityRevision &&
+        seenHistory.current?.sessionId !== data.session_id
+      )
+        setHistoryLoadError(
+          'The database is open, but History could not be loaded. ' + error.message,
+        );
     }
   }, []);
   useEffect(() => {
-    let live = true;
     const id = savedSession();
     if (!id) {
       setLoading(false);
       return;
     }
-    api('/api/status', { sessionId: id })
+    const controller = new AbortController();
+    const { signal } = controller;
+    const revision = version.current;
+    const current = () => !signal.aborted && version.current === revision;
+    api('/api/status', { sessionId: id, signal })
       .then((data) => {
-        if (!live) return;
-        if (!data.session_required && !data.ended_at) return adopt(data);
-        rememberSession(null);
-        setMessage('Choose a database to continue. Your previous session has ended.');
+        if (!current()) return;
+        if (data?.session_required || data?.ended_at) {
+          rememberSession(null);
+          setMessage('Choose a database to continue. Your previous session has ended.');
+        } else if (data?.session_id && Array.isArray(data.tables)) {
+          return adopt(data, signal);
+        } else {
+          setRestoreError('The server did not return the saved database status.');
+        }
       })
       .catch((error) => {
-        if (live) {
+        if (!current()) return;
+        if (
+          error.status === 403 ||
+          error.code === 'session_unavailable' ||
+          error.recovery === 'reconnect'
+        ) {
           rememberSession(null);
           setMessage('Choose a database to continue. ' + error.message);
+        } else {
+          setRestoreError(error.message || 'The saved database status could not be loaded.');
         }
       })
       .finally(() => {
-        if (live) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       });
     return () => {
-      live = false;
+      controller.abort();
       version.current++;
       active.current = null;
     };
-  }, [user.account_id, adopt]);
+  }, [user.account_id, adopt, restoreAttempt]);
+  function retryRestore() {
+    if (loading || !restoreError) return;
+    setRestoreError('');
+    setLoading(true);
+    setRestoreAttempt((attempt) => attempt + 1);
+  }
+  function skipRestore() {
+    rememberSession(null);
+    setRestoreError('');
+  }
   const refresh = useCallback(async (id, signal) => {
     const revision = version.current;
     const statusRevision = ++statusVersion.current;
@@ -124,6 +160,7 @@ export function useWorkbench(user) {
       setFeed([]);
       setSession(null);
       setMessage(message);
+      setHistoryLoadError('');
     };
     try {
       const data = await api('/api/status', { sessionId: id, signal });
@@ -188,6 +225,7 @@ export function useWorkbench(user) {
       const boundary = status.conversation_after || 0;
       const saved = restoredFeed(history, boundary);
       seenHistory.current = { sessionId: id, revision: status.history_revision };
+      setHistoryLoadError('');
       setFeed((previous) => {
         const merged = new Map(
           previous
@@ -496,6 +534,7 @@ export function useWorkbench(user) {
       setSession(null);
       setFeed([]);
       setMessage('Session ended. Your databases and history are saved.');
+      setHistoryLoadError('');
     } finally {
       inFlight.current = false;
       setBusy(false);
@@ -537,8 +576,11 @@ export function useWorkbench(user) {
     session,
     feed,
     loading,
+    restoreError,
+    retryRestore,
+    skipRestore,
     busy,
-    message,
+    message: message || historyLoadError,
     pending,
     workingCommands,
     open,

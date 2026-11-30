@@ -193,9 +193,39 @@ class CloudStateTests(unittest.TestCase):
         with cloud_state.transaction():
             (self.root / "account.sqlite3").write_bytes(b"before")
         revision = self.store.revision
-        with cloud_state.transaction():
+        with patch.object(cloud_state, "snapshot", wraps=cloud_state.snapshot) as snapshot, cloud_state.transaction():
             self.assertEqual((self.root / "account.sqlite3").read_bytes(), b"before")
+        snapshot.assert_not_called()
         self.assertEqual(self.store.revision, revision)
+
+    def test_cleanup_failure_preserves_storage_error_and_reloads_committed_state(self):
+        scratch = self.root / "account.sqlite3"
+        with cloud_state.transaction():
+            scratch.write_bytes(b"committed")
+        with patch.object(self.store, "rollback", side_effect=OSError("private rollback detail")), \
+                patch.object(cloud_state, "restore", side_effect=OSError("private restore detail")), \
+                self.assertLogs("backend.cloud_state", level="ERROR") as logged:
+            with self.assertRaisesRegex(cloud_state.StateLimit, "Fixture storage limit"):
+                with cloud_state.transaction():
+                    scratch.write_bytes(b"uncommitted")
+                    raise cloud_state.StateLimit("Fixture storage limit")
+        self.assertIn("stage=rollback", logged.output[0])
+        self.assertIn("stage=restore_after_failure", logged.output[1])
+        self.assertNotIn("private", " ".join(logged.output))
+        self.assertIsNone(cloud_state._version)
+        with cloud_state.transaction():
+            self.assertEqual(scratch.read_bytes(), b"committed")
+
+    def test_connection_close_failure_preserves_the_committed_result(self):
+        with patch.object(self.store, "close", side_effect=OSError("private connection detail")), \
+                self.assertLogs("backend.cloud_state", level="ERROR") as logged:
+            with cloud_state.transaction():
+                (self.root / "account.sqlite3").write_bytes(b"saved")
+        self.assertEqual(self.store.revision, 1)
+        self.assertIn("stage=close", logged.output[0])
+        self.assertNotIn("private connection detail", logged.output[0])
+        with zipfile.ZipFile(BytesIO(self.store.payload)) as archive:
+            self.assertEqual(archive.read("account.sqlite3"), b"saved")
 
     def test_invalid_archive_cannot_escape_or_remove_existing_state(self):
         cloud_state.scratch_root(self.root)

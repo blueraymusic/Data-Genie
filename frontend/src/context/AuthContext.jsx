@@ -34,6 +34,8 @@ export function AuthProvider({ children }) {
         api('/api/auth/session', { signal: controller.signal }),
         stopped,
       ]);
+      if (data?.user !== null && !Number.isInteger(data?.user?.account_id))
+        throw new Error('Data Genie could not confirm your login. Try again.');
       if (generation.current === revision) {
         if (account.current !== null && account.current !== data.user?.account_id)
           rememberSession(null);

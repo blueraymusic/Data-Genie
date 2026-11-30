@@ -159,7 +159,9 @@ describe('React pages and account flow', () => {
       const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
       const events = userEvent.setup();
       render(<App />);
-      expect(await screen.findByRole('heading', { name: title, exact: true })).toBeTruthy();
+      expect(
+        await screen.findByRole('heading', { name: title, exact: true }, { timeout: 4000 }),
+      ).toBeTruthy();
       if (path.startsWith('/workspaces'))
         await waitFor(() => expect(screen.getByLabelText('Select workspace').value).toBe('team'));
       // Exercise a route transition in the same mounted lazy workspace, not only its first render.
@@ -179,6 +181,52 @@ describe('React pages and account flow', () => {
     },
   );
 
+  it.each([
+    ['/app?view=sql', 'Run SQL.'],
+    ['/connect-agent?flow=' + 'a'.repeat(43), 'Example client'],
+  ])(
+    'reopens %s in place when a login check failed during a gateway outage',
+    async (path, title) => {
+      history.replaceState({}, '', path);
+      const saved = JSON.stringify({ session_id: session.session_id });
+      sessionStorage.setItem('data-genie-session', saved);
+      let loginChecks = 0;
+      fetch.mockImplementation((url) => {
+        if (url === '/api/auth/session') {
+          if (++loginChecks <= 2)
+            return Promise.resolve({
+              ok: false,
+              status: 504,
+              json: async () => {
+                throw new SyntaxError('Expected JSON');
+              },
+            });
+          return response({ user, csrf_token: 'csrf-test' });
+        }
+        if (url.startsWith('/api/oauth/flow'))
+          return response({ client_name: 'Example client', scopes: [], workspaces: [] });
+        if (url === '/api/status') return response(session);
+        if (url.startsWith('/api/history')) return response({ requests: [] });
+        return response({ sessions: [] });
+      });
+
+      const events = userEvent.setup();
+      render(<App />);
+      expect((await screen.findByRole('alert')).textContent).toContain('temporarily unavailable');
+      expect(location.pathname + location.search).toBe(path);
+      expect(sessionStorage.getItem('data-genie-session')).toBe(saved);
+      await events.click(screen.getByRole('button', { name: 'Retry connection', exact: true }));
+      expect(
+        await screen.findByRole('heading', { name: title, exact: true }, { timeout: 5000 }),
+      ).toBeTruthy();
+      expect(location.pathname + location.search).toBe(path);
+      expect(sessionStorage.getItem('data-genie-session')).toBe(saved);
+      expect(loginChecks).toBe(3);
+      expect(fetch.mock.calls.every(([, options]) => options.method === 'GET')).toBe(true);
+    },
+    8000,
+  );
+
   it.each(['/signin', '/signup'])(
     'retries an initial connection error on %s with only a GET and preserves form drafts',
     async (path) => {
@@ -188,7 +236,7 @@ describe('React pages and account flow', () => {
       fetch.mockImplementation((path) =>
         path === '/api/auth/providers'
           ? response({ google: { enabled: false } })
-          : ++reads === 1
+          : ++reads <= 2
             ? response({ error: 'Cloud storage is starting. Please try again.' }, 503)
             : new Promise((resolve) => {
                 finishCheck = resolve;
@@ -235,6 +283,7 @@ describe('React pages and account flow', () => {
       }
       expect(fetch.mock.calls.map(([url, options]) => [url, options.method])).toEqual([
         ['/api/auth/session', 'GET'],
+        ['/api/auth/session', 'GET'],
         ['/api/auth/providers', 'GET'],
         ['/api/auth/session', 'GET'],
       ]);
@@ -248,7 +297,7 @@ describe('React pages and account flow', () => {
       path === '/api/auth/providers'
         ? response({ google: { enabled: false } })
         : response(
-            { error: ++reads === 1 ? 'Initial storage error' : 'Storage is still starting' },
+            { error: ++reads <= 2 ? 'Initial storage error' : 'Storage is still starting' },
             503,
           ),
     );
@@ -265,18 +314,20 @@ describe('React pages and account flow', () => {
     expect(screen.getByRole('textbox', { name: 'Email', exact: true }).value).toBe(user.email);
     expect(fetch.mock.calls.map(([url, options]) => [url, options.method])).toEqual([
       ['/api/auth/session', 'GET'],
+      ['/api/auth/session', 'GET'],
       ['/api/auth/providers', 'GET'],
+      ['/api/auth/session', 'GET'],
       ['/api/auth/session', 'GET'],
     ]);
   });
 
   it('clears a stale connection error on login and never automatically replays a failed POST', async () => {
     history.replaceState({}, '', '/signin');
-    fetch.mockImplementation((path) =>
-      path === '/api/auth/session'
-        ? response({ error: 'Initial storage error' }, 503)
-        : response({ error: 'Email or password is incorrect.' }, 401),
-    );
+    fetch.mockImplementation((path) => {
+      if (path === '/api/auth/providers') return response({ google: { enabled: false } });
+      if (path === '/api/auth/session') return response({ error: 'Initial storage error' }, 503);
+      return response({ error: 'Email or password is incorrect.' }, 401);
+    });
     const events = userEvent.setup();
     render(<App />);
     await screen.findByText('Initial storage error');
@@ -290,6 +341,7 @@ describe('React pages and account flow', () => {
     await events.click(screen.getByRole('button', { name: 'Show password', exact: true }));
     expect(fetch.mock.calls.map(([url, options]) => [url, options.method])).toEqual([
       ['/api/auth/session', 'GET'],
+      ['/api/auth/session', 'GET'],
       ['/api/auth/providers', 'GET'],
       ['/api/auth/login', 'POST'],
     ]);
@@ -298,11 +350,14 @@ describe('React pages and account flow', () => {
   it('rechecks storage after a login connection failure without resubmitting credentials', async () => {
     history.replaceState({}, '', '/signin');
     const message = 'Cloud storage is temporarily unavailable. No request was run.';
-    fetch.mockImplementation((path) =>
-      path === '/api/auth/session'
-        ? response({ user: null })
-        : response({ error: message, code: 'cloud_storage_unavailable', recovery: 'retry' }, 503),
-    );
+    fetch.mockImplementation((path) => {
+      if (path === '/api/auth/session') return response({ user: null });
+      if (path === '/api/auth/providers') return response({ google: { enabled: false } });
+      return response(
+        { error: message, code: 'cloud_storage_unavailable', recovery: 'retry' },
+        503,
+      );
+    });
     const events = userEvent.setup();
     render(<App />);
     const email = await screen.findByRole('textbox', { name: 'Email', exact: true });

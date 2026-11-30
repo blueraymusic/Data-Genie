@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect, useLayoutEffect } from 'react';
+import { Component, lazy, Suspense, useEffect, useLayoutEffect, useState } from 'react';
 import { Router, useRouter } from './lib/router';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
@@ -17,8 +17,9 @@ import { captureWorkspaceInvitation, readWorkspaceInvitation } from './lib/works
 const WorkspaceApp = lazy(() => import('./pages/WorkspaceApp'));
 
 function ProtectedPages() {
-  const { user, loading } = useAuth(),
+  const { user, loading, error, connectionError, refresh } = useAuth(),
     { pathname, route, navigate } = useRouter();
+  const [retrying, setRetrying] = useState(false);
   const authPage = pathname === '/signin' || pathname === '/signup';
   const googleVerification = isGoogleSignupVerification(route);
   const finishingLogin = user && authPage && !googleVerification;
@@ -27,17 +28,42 @@ function ProtectedPages() {
     if (captureWorkspaceInvitation(route)) navigate('/workspaces', true);
   }, [route, navigate]);
   useEffect(() => {
-    if (!loading && !user && !authPage) navigate('/signin', true);
+    if (!loading && !user && !authPage && !connectionError) navigate('/signin', true);
     if (!loading && finishingLogin)
       navigate(
         pendingAgentAuthorization() || (readWorkspaceInvitation() ? '/workspaces' : '/databases'),
         true,
       );
-  }, [loading, user, pathname, authPage, finishingLogin, navigate]);
+  }, [loading, user, pathname, authPage, finishingLogin, connectionError, navigate]);
   if (loading || finishingLogin)
     return (
       <AuthShell title="A moment, please." lead="Checking your login.">
         <p role="status">Loading…</p>
+      </AuthShell>
+    );
+  if (!user && !authPage && connectionError)
+    return (
+      <AuthShell title="Couldn’t check your login." lead="Try again to return to this page.">
+        <p className="err" role="alert">
+          {error}
+        </p>
+        <button
+          className="btn pri"
+          type="button"
+          disabled={retrying}
+          onClick={async () => {
+            setRetrying(true);
+            try {
+              await refresh();
+            } catch {
+              // The auth provider displays the latest connection error.
+            } finally {
+              setRetrying(false);
+            }
+          }}
+        >
+          {retrying ? 'Checking connection…' : 'Retry connection'}
+        </button>
       </AuthShell>
     );
   return user && !googleVerification ? (
