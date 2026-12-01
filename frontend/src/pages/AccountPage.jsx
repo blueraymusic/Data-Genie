@@ -106,7 +106,11 @@ export default function AccountPage({ workbench, mode, setMode }) {
                 </p>
               }
             >
-              <AgentAccess passwordEnabled={passwordEnabled} active={agentsOpen} />
+              <AgentAccess
+                passwordEnabled={passwordEnabled}
+                googleLinked={user.google_linked}
+                active={agentsOpen}
+              />
             </Suspense>
           </div>
         )}

@@ -16,7 +16,7 @@ Connections expire after 30 days and can be revoked in **Account → Agents & AP
 
 ## HTTP API and local bridge
 
-For scripts, create an expiring workspace key in Account and use the HTTP API at `https://data-genie.space/api/v1` with a Bearer header.
+For scripts, create an expiring workspace key in **Account & preferences → Agents & API** and use the HTTP API at `https://data-genie.space/api/v1` with a Bearer header. Google-only accounts can create a key within five minutes of signing in with Google. Password accounts confirm their Data Genie password.
 
 The optional `server.py` is a local **stdio MCP bridge** to that HTTP API. Install its dependencies on the agent machine:
 

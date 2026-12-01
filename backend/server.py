@@ -31,6 +31,20 @@ from .connections import ConnectionFailure
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_JSON_BYTES = 36 * 1024 * 1024
+CONTENT_SECURITY_POLICY = "; ".join((
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "font-src 'self'",
+    "img-src 'self' data: blob:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "worker-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+))
+INTERNAL_ERROR = "The request could not be completed. Check History before retrying a change."
 STATIC_FILES = {
     "/connect-agent": ("frontend/dist/index.html", "text/html; charset=utf-8"),
     "/favicon.svg": ("frontend/public/favicon.svg", "image/svg+xml"),
@@ -68,6 +82,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         if getattr(self, "response_cookie", None):
@@ -445,7 +460,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"error": str(exc)}, 403)
         except ConnectionFailure as exc:
             return self.json(exc.payload(), exc.status)
-        except (ValueError, sqlite3.Error) as exc:
+        except sqlite3.Error:
+            return self.json({"error": INTERNAL_ERROR}, 400)
+        except ValueError as exc:
             return self.json({"error": str(exc)}, 400)
         except OSError:
             return self.json({"error": "The requested file could not be read."}, 400)
@@ -647,7 +664,9 @@ class Handler(BaseHTTPRequestHandler):
                              headers={"Retry-After": str(exc.retry_after)})
         except ConnectionFailure as exc:
             return self.json(exc.payload(), exc.status)
-        except (ValueError, TypeError, binascii.Error, sqlite3.Error) as exc:
+        except sqlite3.Error:
+            return self.json({"error": INTERNAL_ERROR}, 400)
+        except (ValueError, TypeError, binascii.Error) as exc:
             return self.json({"error": str(exc)}, 400)
         except OSError:
             return self.json({"error": "The database file could not be accessed."}, 400)

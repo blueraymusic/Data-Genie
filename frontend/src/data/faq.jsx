@@ -562,6 +562,29 @@ export const faqGroups = [
         ),
       },
       {
+        question: 'How do I create an API key?',
+        help: ['api key', 'agent key', 'mcp key', 'create an api key', 'google sign in api key'],
+        search:
+          'In Account & preferences, open Agents & API and select New agent key. Choose a workspace, permissions, and an expiry. Confirm your Data Genie password if your account has one. Google-only accounts can create a key within five minutes of a fresh Google sign-in. If it has been longer, sign in with Google again and return to Agents & API. Use the key for the HTTP API or optional local MCP bridge. Hosted remote MCP uses browser OAuth.',
+        answer: (
+          <>
+            <p>
+              Open <strong>Account &amp; preferences → Agents &amp; API</strong> and select{' '}
+              <strong>New agent key</strong>. Choose a workspace, permissions, and an expiry.
+            </p>
+            <p>
+              If your account has a Data Genie password, confirm it. For a Google-only account,
+              create the key within five minutes of signing in with Google. If the window has
+              passed, sign in with Google again and return to <strong>Agents &amp; API</strong>.
+            </p>
+            <p>
+              Copy the key for the HTTP API or the optional local MCP bridge. Hosted remote MCP uses
+              browser OAuth.
+            </p>
+          </>
+        ),
+      },
+      {
         question: 'What can an agent do with my account?',
         search:
           'Agent key scopes permissions expire revoke read databases query prepare change manual confirmation create blank SQLite database private report draft AI report generate viewer shared reports only no publishing invitations permissions.',

@@ -7,7 +7,7 @@ import secrets
 import time
 import uuid
 
-from .authentication import LoginRequired, TooManyAttempts
+from .authentication import IDLE_LIFETIME, LoginRequired, TooManyAttempts, token_hash
 from .workspaces import WorkspaceStore, _serialized
 
 
@@ -19,6 +19,12 @@ SCOPES = {
     'reports:write': 'Create and update your private report drafts',
     'reports:generate': 'Draft reports with Data Genie AI',
 }
+GOOGLE_KEY_APPROVAL_LIFETIME = 5 * 60
+
+
+class GoogleReauthenticationRequired(PermissionError):
+    def __init__(self):
+        super().__init__('Sign in with Google again, then create your key within five minutes.')
 
 
 class AgentTokens(WorkspaceStore):
@@ -28,8 +34,21 @@ class AgentTokens(WorkspaceStore):
                                           'expires_at', 'last_used', 'revoked_at')} | {
             'scopes': json.loads(row['scopes_json'])}
 
+    @staticmethod
+    def _google_approval_expiry(connection, account_id, login_token, now):
+        row = connection.execute('''SELECT b.created_at,b.expires_at,b.last_seen,a.password_hash
+            FROM browser_logins b JOIN accounts a USING(account_id)
+            WHERE b.token_hash=? AND b.account_id=? AND EXISTS (
+                SELECT 1 FROM google_identities g WHERE g.account_id=b.account_id
+            )''', (token_hash(login_token), account_id)).fetchone()
+        if not row or row['password_hash'].startswith('pbkdf2_sha256$') or row['created_at'] > now:
+            return 0
+        expires = min(row['created_at'] + GOOGLE_KEY_APPROVAL_LIFETIME,
+                      row['expires_at'], row['last_seen'] + IDLE_LIFETIME)
+        return expires if expires > now else 0
+
     @_serialized
-    def create(self, account_id, payload):
+    def create(self, account_id, payload, *, google_login_token=None):
         name, scopes, days = payload.get('name'), payload.get('scopes', ['databases:read']), payload.get('days', 7)
         if not isinstance(name, str) or not name.strip() or len(name) > 80 or any(ord(c) < 32 for c in name):
             raise ValueError('Give this key a name, up to 80 characters.')
@@ -40,9 +59,12 @@ class AgentTokens(WorkspaceStore):
         scopes = sorted(set(scopes))
         if 'queries:prepare' in scopes and 'databases:read' not in scopes:
             raise ValueError('Allow database reading before preparing changes.')
-        now = int(time.time())
         token = 'dg_' + secrets.token_urlsafe(32)
         with self.repository._connection(write=True) as connection:
+            now = int(time.time())
+            if google_login_token is not None and not self._google_approval_expiry(
+                    connection, account_id, google_login_token, now):
+                raise GoogleReauthenticationRequired()
             workspace = self._membership(connection, account_id, payload.get('workspace_id'))
             if workspace['archived_at'] and scopes != ['reports:read']:
                 raise PermissionError('Archived workspaces allow report reading only.')
@@ -61,10 +83,14 @@ class AgentTokens(WorkspaceStore):
             row = connection.execute('SELECT * FROM agent_tokens WHERE token_id=?', (token_id,)).fetchone()
             return {**self.public(row), 'token': token}
 
-    def list(self, account_id):
+    def list(self, account_id, *, google_login_token=None):
         with self.repository._connection() as connection:
             rows = connection.execute('SELECT * FROM agent_tokens WHERE account_id=? ORDER BY created_at DESC,token_id', (account_id,)).fetchall()
-            return {'tokens': [self.public(row) for row in rows], 'scopes': SCOPES}
+            result = {'tokens': [self.public(row) for row in rows], 'scopes': SCOPES}
+            if google_login_token is not None:
+                result['google_key_approval_expires_at'] = self._google_approval_expiry(
+                    connection, account_id, google_login_token, int(time.time()))
+        return result
 
     @_serialized
     def revoke(self, account_id, token_id):

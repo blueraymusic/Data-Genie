@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, formatTime } from '../lib/api';
+import { api, formatTime, rememberSession } from '../lib/api';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { Icon } from './Icon';
 import '../styles/agents.css';
@@ -13,7 +13,21 @@ const labels = {
   'reports:generate': 'Draft with Data Genie AI',
 };
 
-export function AgentAccess({ passwordEnabled, active = true }) {
+function GoogleKeySignIn() {
+  return (
+    <div>
+      <p className="small muted">
+        Sign in with the same Google account, then return to Account &amp; preferences → Agents
+        &amp; API within five minutes to create a key.
+      </p>
+      <a className="btn" href="/api/auth/google/start" onClick={() => rememberSession(null)}>
+        Sign in with Google again
+      </a>
+    </div>
+  );
+}
+
+export function AgentAccess({ passwordEnabled, googleLinked = false, active = true }) {
   const [data, setData] = useState(null),
     [error, setError] = useState(''),
     [dialog, setDialog] = useState(false),
@@ -42,6 +56,20 @@ export function AgentAccess({ passwordEnabled, active = true }) {
       });
     return () => controller.abort();
   }, [revision, active]);
+  const googleOnly = !passwordEnabled && googleLinked;
+  const googleApprovalExpires = (data?.google_key_approval_expires_at ?? 0) * 1000;
+  const googleApprovalActive = googleOnly && googleApprovalExpires > Date.now();
+  const canCreate = passwordEnabled || googleApprovalActive;
+  useEffect(() => {
+    if (!active || !googleApprovalActive) return;
+    const timer = setTimeout(
+      () => {
+        setData((current) => ({ ...current, google_key_approval_expires_at: 0 }));
+      },
+      Math.max(0, googleApprovalExpires - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [active, googleApprovalActive, googleApprovalExpires]);
   const workspace = data?.workspaces.find((item) => item.workspace_id === workspaceId);
   const allowed = Object.keys(labels).filter((scope) =>
     workspace?.role === 'viewer' || workspace?.archived_at
@@ -51,7 +79,7 @@ export function AgentAccess({ passwordEnabled, active = true }) {
   const selectedScopes = [...new Set(scopes.filter((scope) => allowed.includes(scope)))];
   async function create(event) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || !canCreate) return;
     const form = event.currentTarget,
       values = Object.fromEntries(new FormData(form));
     setBusy(true);
@@ -62,7 +90,7 @@ export function AgentAccess({ passwordEnabled, active = true }) {
         body: {
           name: values.name,
           workspace_id: workspaceId,
-          password: values.password,
+          ...(passwordEnabled ? { password: values.password } : {}),
           days: Number(values.days),
           scopes: selectedScopes,
         },
@@ -72,6 +100,8 @@ export function AgentAccess({ passwordEnabled, active = true }) {
       const { token: secret, ...metadata } = result;
       setData((current) => ({ ...current, tokens: [metadata, ...current.tokens] }));
     } catch (e) {
+      if (googleOnly && e.code === 'google_reauthentication_required')
+        setData((current) => ({ ...current, google_key_approval_expires_at: 0 }));
       setError(e.message);
     } finally {
       setBusy(false);
@@ -160,7 +190,7 @@ export function AgentAccess({ passwordEnabled, active = true }) {
         </div>
         <button
           className="btn"
-          disabled={!data?.workspaces.length || !passwordEnabled || busy}
+          disabled={!data?.workspaces.length || !canCreate || busy}
           onClick={() => {
             setCreated(null);
             setError('');
@@ -170,9 +200,10 @@ export function AgentAccess({ passwordEnabled, active = true }) {
           New agent key
         </button>
       </div>
-      {!passwordEnabled && (
+      {!dialog && data && googleOnly && !googleApprovalActive && <GoogleKeySignIn />}
+      {!passwordEnabled && !googleLinked && (
         <p className="small muted">
-          Creating agent keys currently requires a Data Genie password account.
+          Creating agent keys requires a Data Genie password or a Google sign-in.
         </p>
       )}
       {!data && !error && (
@@ -284,8 +315,9 @@ export function AgentAccess({ passwordEnabled, active = true }) {
                 Copy key
               </button>
               <p className="small muted">
-                Set DATA_GENIE_API_KEY in your MCP client’s private environment. Keep this key out
-                of chat messages and source control. Revoke it here whenever needed.
+                Use this key as a Bearer token for the HTTP API or set{' '}
+                <code>DATA_GENIE_API_KEY</code> in your local MCP bridge. Keep it out of chat
+                messages and source control.
               </p>
               <button className="btn pri" onClick={close}>
                 Done
@@ -368,16 +400,22 @@ export function AgentAccess({ passwordEnabled, active = true }) {
                 Changes wait for your review in the site. Reports stay private drafts. AI drafting
                 uses your existing quota and sends the supplied notes to Data Genie’s AI service.
               </p>
-              <label>
-                Confirm your password
-                <input
-                  name="password"
-                  type="password"
-                  required
-                  maxLength={128}
-                  autoComplete="current-password"
-                />
-              </label>
+              {passwordEnabled ? (
+                <label>
+                  Confirm your password
+                  <input
+                    name="password"
+                    type="password"
+                    required
+                    maxLength={128}
+                    autoComplete="current-password"
+                  />
+                </label>
+              ) : googleApprovalActive ? (
+                <p className="small muted">Your recent Google sign-in confirms your identity.</p>
+              ) : (
+                <GoogleKeySignIn />
+              )}
               {error && (
                 <p className="err" role="alert">
                   {error}
@@ -387,7 +425,7 @@ export function AgentAccess({ passwordEnabled, active = true }) {
                 <button className="btn" type="button" onClick={close} disabled={busy}>
                   Cancel
                 </button>
-                <button className="btn pri" disabled={busy || !selectedScopes.length}>
+                <button className="btn pri" disabled={busy || !selectedScopes.length || !canCreate}>
                   {busy ? 'Creating key…' : 'Create key'}
                 </button>
               </div>

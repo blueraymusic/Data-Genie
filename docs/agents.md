@@ -18,12 +18,12 @@ The endpoint shares the existing Azure B1 app and cloud storage. It adds no host
 
 ## Create a key
 
-1. Sign in and open **Account → Agents & API**.
+1. Sign in and open **Account & preferences → Agents & API**.
 2. Select **New agent key**, choose one workspace, and allow only the actions needed.
-3. Choose an expiry and confirm your Data Genie password.
+3. Choose an expiry. If your account has a Data Genie password, confirm it. For a Google-only account, create the key within five minutes of signing in with Google. If the window has passed, sign in with Google again and return to **Agents & API**.
 4. Copy the key once. Keep it in your agent client's private environment or secret store.
 
-Keys expire after 1, 7, 30, or 90 days. Revoke them in Account at any time. Changing your Data Genie password also revokes your agent keys. Creating keys currently requires a password account. Keys cannot create other keys.
+Use this key with the HTTP API or the optional local MCP bridge. Keys expire after 1, 7, 30, or 90 days. Revoke them in Account at any time. Changing your Data Genie password also revokes your agent keys. Keys cannot create other keys.
 
 A key's actions are limited by both its selected scopes and your **current** workspace role and database grants. A viewer can access shared reports only. Revoking database access or removing a member also blocks their agent's subsequent requests. A request already running may finish; revocation does not undo completed work.
 

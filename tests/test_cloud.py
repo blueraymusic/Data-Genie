@@ -1,8 +1,10 @@
 """Cloud boundaries: durable recovery, HTTPS, private-network blocking and packaging."""
+from http.cookies import SimpleCookie
 from io import BytesIO
 from pathlib import Path
 import tempfile
 import json
+import sqlite3
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -13,6 +15,21 @@ from backend import wsgi
 from backend.connections.network import public_address
 from scripts.package_cloud import package
 from scripts.configure_cloud_firewall import configured_sql_server, main as configure_firewall
+
+
+def hosted_request(path="/healthz", host="genie.example.test", method="GET", origin=None,
+                   payload=None, headers=None):
+    body = json.dumps(payload).encode() if payload is not None else b""
+    environ = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": "",
+               "HTTP_HOST": host, "REMOTE_ADDR": "192.0.2.1", "wsgi.input": BytesIO(body),
+               "CONTENT_TYPE": "application/json", "CONTENT_LENGTH": str(len(body)),
+               **(headers or {})}
+    if origin:
+        environ["HTTP_ORIGIN"] = origin
+    response = {}
+    def start(status, response_headers): response.update(status=status, headers=dict(response_headers))
+    response["body"] = b"".join(wsgi.application(environ, start))
+    return response
 
 
 class FakeStore:
@@ -288,16 +305,87 @@ class CloudStateTests(unittest.TestCase):
             restored = request("GET","/api/schema",session=session)
             self.assertEqual([table["name"] for table in restored["tables"]],["tasks"])
 
+    def test_authenticated_errors_and_cookie_lifecycle(self):
+        from backend import authentication, workbench
+
+        def login(email):
+            response = hosted_request("/api/auth/login", method="POST",
+                                      payload={"email": email, "password": password})
+            self.assertEqual(response["status"], "200 OK")
+            payload = json.loads(response["body"])
+            cookie = SimpleCookie(response["headers"]["Set-Cookie"])[authentication.COOKIE_NAME]
+            self.assertNotIn(cookie.value.encode(), response["body"])
+            headers = {"HTTP_COOKIE": f"{cookie.key}={cookie.value}",
+                       "HTTP_X_CSRF_TOKEN": payload["csrf_token"]}
+            return cookie, headers
+
+        def check_error(response, status, message):
+            self.assertEqual(response["status"], status)
+            self.assertEqual(json.loads(response["body"])["error"], message)
+            self.assertEqual(response["headers"]["Cache-Control"], "no-store")
+            self.assertIn("script-src 'self'", response["headers"]["Content-Security-Policy"])
+            self.assertNotIn("Set-Cookie", response["headers"])
+
+        password = "a long hosted fixture password"
+        owner = "owner@example.test"
+        guest = "guest@example.test"
+        with patch.multiple(workbench, REPOSITORY_PATH=self.root / "repository.sqlite3",
+                            DATABASE_DIRECTORY=self.root / "databases"):
+            with cloud_state.transaction():
+                accounts = authentication.Accounts(workbench.get_repository())
+                accounts.register("Cloud", "Owner", owner, password)
+                accounts.register("Cloud", "Guest", guest, password)
+
+            cookie, owner_headers = login(owner)
+            self.assertTrue(cookie["secure"])
+            self.assertTrue(cookie["httponly"])
+            self.assertEqual(cookie["samesite"], "Strict")
+            self.assertEqual(cookie["path"], "/")
+            self.assertEqual(cookie["domain"], "")
+            self.assertEqual(int(cookie["max-age"]), authentication.LOGIN_LIFETIME)
+            session = hosted_request("/api/auth/session", headers=owner_headers)
+            self.assertEqual(json.loads(session["body"])["user"]["email"], owner)
+
+            opened = hosted_request("/api/sessions", method="POST", headers=owner_headers,
+                                    payload={"database_mode": "create", "database_name": "fixture"})
+            self.assertEqual(opened["status"], "201 Created")
+            session_header = {"HTTP_X_SESSION_ID": json.loads(opened["body"])["session_id"]}
+            _, guest_headers = login(guest)
+
+            check_error(hosted_request("/api/history", headers=owner_headers), "400 Bad Request",
+                        "Choose a saved session to view its history.")
+            check_error(hosted_request("/api/schema", headers={**guest_headers, **session_header}),
+                        "403 Forbidden", "This session is not available for your account.")
+            check_error(hosted_request("/api/auth/logout", method="POST",
+                                       headers={"HTTP_COOKIE": owner_headers["HTTP_COOKIE"]}),
+                        "403 Forbidden", "Reload the page before sending this request.")
+
+            owned = {**owner_headers, **session_header}
+            for path, method, handler, payload in (
+                ("/api/schema", "GET", "schema_for_session", None),
+                ("/api/query", "POST", "submit_request", {"sql": "SELECT 1"}),
+            ):
+                with self.subTest(path=path), patch.object(
+                    workbench, handler, side_effect=sqlite3.OperationalError("private fixture path")
+                ):
+                    check_error(hosted_request(path, method=method, headers=owned, payload=payload),
+                                "400 Bad Request",
+                                "The request could not be completed. Check History before retrying a change.")
+
+            logout = hosted_request("/api/auth/logout", method="POST", headers=owner_headers)
+            self.assertEqual(logout["status"], "200 OK")
+            expired = SimpleCookie(logout["headers"]["Set-Cookie"])[authentication.COOKIE_NAME]
+            self.assertEqual(expired.value, "")
+            self.assertEqual(expired["max-age"], "0")
+            for attribute in ("secure", "httponly", "samesite", "path", "domain"):
+                self.assertEqual(expired[attribute], cookie[attribute])
+            response = hosted_request("/api/schema", headers=owned)
+            self.assertEqual(response["status"], "401 Unauthorized")
+            self.assertTrue(json.loads(response["body"])["auth_required"])
+
 
 class HostingTests(unittest.TestCase):
-    def request(self, path="/healthz", host="genie.example.test", method="GET", origin=None):
-        environ = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": "",
-                   "HTTP_HOST": host, "REMOTE_ADDR": "192.0.2.1", "wsgi.input": BytesIO()}
-        if origin: environ["HTTP_ORIGIN"] = origin
-        response = {}
-        def start(status, headers): response.update(status=status, headers=dict(headers))
-        response["body"] = b"".join(wsgi.application(environ, start))
-        return response
+    request = staticmethod(hosted_request)
 
     def test_https_liveness_does_not_wake_or_require_sql(self):
         with patch.dict("os.environ", {"GENIE_PUBLIC_URL": "https://genie.example.test"}), \
@@ -309,6 +397,10 @@ class HostingTests(unittest.TestCase):
                     response = self.request(path)
                     self.assertEqual(response["status"], "200 OK")
                     self.assertIn("max-age", response["headers"]["Strict-Transport-Security"])
+                    policy = response["headers"]["Content-Security-Policy"]
+                    for directive in ("default-src 'none'", "script-src 'self'", "form-action 'self'",
+                                      "frame-ancestors 'none'", "img-src 'self' data: blob:"):
+                        self.assertIn(directive, policy.split("; "))
 
     def test_unknown_non_api_paths_are_not_found_without_account_or_sql_access(self):
         with patch.dict("os.environ", {"GENIE_PUBLIC_URL": "https://genie.example.test"}), \

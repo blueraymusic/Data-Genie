@@ -4,7 +4,7 @@ from http import HTTPStatus
 from io import BytesIO
 from urllib.parse import quote, urlsplit
 
-from .server import Handler
+from .server import Handler, INTERNAL_ERROR
 from . import cloud_state
 from . import settings
 from .client_ip import client_ip
@@ -92,7 +92,7 @@ def application(environ, start_response):
         request.response_headers = []
         request.response_cookie = None
         request.response_cookies = []
-        request.json({"error": "The request could not be completed. Check History before retrying a change."}, 500)
+        request.json({"error": INTERNAL_ERROR}, 500)
     headers = request.response_headers + [
         ("X-Frame-Options", "DENY"),
         ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),

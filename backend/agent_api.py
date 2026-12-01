@@ -4,7 +4,7 @@ import re
 
 from . import authentication, workbench
 from .agent_actions import AgentActions, TOOLS
-from .agent_tokens import AgentTokens
+from .agent_tokens import AgentTokens, GoogleReauthenticationRequired
 
 
 def openapi():
@@ -63,7 +63,8 @@ def browser_get(handler, path, user):
         return True
     if path != '/api/agent-tokens':
         return False
-    handler.json(AgentTokens(workbench.get_repository()).list(user['account_id']))
+    google_login_token = handler.login_token() if user['google_linked'] and not user['password_enabled'] else None
+    handler.json(AgentTokens(workbench.get_repository()).list(user['account_id'], google_login_token=google_login_token))
     return True
 
 
@@ -81,6 +82,11 @@ def browser_post(handler, path, user):
     if path.endswith('/revoke'):
         handler.json(service.revoke(user['account_id'], payload.get('token_id')))
     else:
-        handler.accounts().verify_password(user['account_id'], payload.get('password'), handler.client_address[0])
-        handler.json(service.create(user['account_id'], payload), 201)
+        google_login_token = handler.login_token() if user['google_linked'] and not user['password_enabled'] else None
+        if google_login_token is None:
+            handler.accounts().verify_password(user['account_id'], payload.get('password'), handler.client_address[0])
+        try:
+            handler.json(service.create(user['account_id'], payload, google_login_token=google_login_token), 201)
+        except GoogleReauthenticationRequired as error:
+            handler.json({'error': str(error), 'code': 'google_reauthentication_required'}, 403)
     return True

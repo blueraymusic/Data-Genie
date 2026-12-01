@@ -123,6 +123,7 @@ async def serve(scope, receive, send):
 
 
 def application(environ, start_response):
+    from .server import CONTENT_SECURITY_POLICY
     from .wsgi import Request
     from .client_ip import client_ip
     request = Request(environ)
@@ -149,7 +150,8 @@ def application(environ, start_response):
                 return [request.wfile.getvalue()]
             copied = {**environ, 'REMOTE_ADDR': client_ip(environ)}
             def headers(status, values, exc_info=None):
-                values += [('Cache-Control', 'no-store'), ('X-Content-Type-Options', 'nosniff'),
+                values += [('Cache-Control', 'no-store'), ('Content-Security-Policy', CONTENT_SECURITY_POLICY),
+                           ('X-Content-Type-Options', 'nosniff'),
                            ('Referrer-Policy', 'no-referrer'), ('X-Frame-Options', 'DENY')]
                 if settings.public_url():
                     values += [('Strict-Transport-Security', 'max-age=31536000')]

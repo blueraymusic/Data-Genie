@@ -20,7 +20,7 @@ class FrontendAssets(HTMLParser):
             self.paths[values["href"]] = "stylesheet" if "stylesheet" in values["rel"].split() else "modulepreload"
 
 
-def read_response(url, timeout, content_types):
+def read_response(url, timeout, content_types, *, require_csp=False):
     with urlopen(url, timeout=timeout) as response:
         final = urlsplit(response.geturl())
         expected = urlsplit(url)
@@ -29,6 +29,13 @@ def read_response(url, timeout, content_types):
         content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
         if content_type not in content_types:
             raise ValueError("The deployed response has an unexpected content type.")
+        if require_csp:
+            policy = response.headers.get("Content-Security-Policy", "")
+            directives = {" ".join(part.split()) for part in policy.split(";")}
+            required = {"default-src 'none'", "script-src 'self'", "base-uri 'none'",
+                        "object-src 'none'", "frame-ancestors 'none'"}
+            if not required <= directives or any(value in policy for value in ("'unsafe-inline'", "'unsafe-eval'")):
+                raise ValueError("The deployed page is missing the enforced browser policy.")
         body = response.read()
         if not body:
             raise ValueError("The deployed response is empty.")
@@ -36,18 +43,13 @@ def read_response(url, timeout, content_types):
 
 
 def check_deployment(origin):
-    html = read_response(origin + "/", 60, {"text/html"}).decode("utf-8")
+    html = read_response(origin + "/", 60, {"text/html"}, require_csp=True).decode("utf-8")
     parser = FrontendAssets()
     parser.feed(html)
     assets = {(urljoin(origin + "/", path), kind) for path, kind in parser.paths.items()}
     kinds = set()
     for asset, kind in sorted(assets):
         parsed = urlsplit(asset)
-        # Google Fonts is an optional, external stylesheet, not a deployed Vite
-        # build asset. Do not fetch it or mistake it for the application's CSS.
-        if (kind == "stylesheet" and parsed.scheme == "https"
-                and parsed.netloc == "fonts.googleapis.com" and parsed.path in {"/css", "/css2"}):
-            continue
         if parsed.scheme != "https" or parsed.netloc != urlsplit(origin).netloc or not parsed.path.startswith("/assets/"):
             raise ValueError("Frontend build assets must use this application's HTTPS origin.")
         if parsed.path.endswith(".js"):
@@ -81,7 +83,7 @@ def main(origin):
     for attempt in range(12):
         try:
             check_deployment(origin)
-            print("HTTPS frontend assets, liveness and cloud-backed session endpoint verified:", origin)
+            print("HTTPS frontend assets, liveness and cloud-backed session endpoint verified with CSP:", origin)
             return
         except Exception:
             if attempt == 11:

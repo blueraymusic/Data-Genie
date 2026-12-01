@@ -9,6 +9,7 @@ from scripts import verify_cloud
 
 
 ORIGIN = "https://genie.example.test"
+CSP = "default-src 'none'; script-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'"
 
 
 class Response(BytesIO):
@@ -34,7 +35,7 @@ class DeploymentVerificationTests(unittest.TestCase):
             "/api/auth/session": (b'{"user":null}', "application/json; charset=utf-8"),
         }
 
-    def fetch(self, resources):
+    def fetch(self, resources, policy=CSP):
         def open_response(url, **kwargs):
             if not url.startswith(ORIGIN + "/"):
                 self.fail("The verifier must not fetch third-party resources.")
@@ -42,7 +43,10 @@ class DeploymentVerificationTests(unittest.TestCase):
             if path not in resources:
                 raise HTTPError(url, 404, "Not found", {}, None)
             body, content_type = resources[path]
-            return Response(url, body, content_type)
+            response = Response(url, body, content_type)
+            if path == "/" and policy:
+                response.headers["Content-Security-Policy"] = policy
+            return response
         return open_response
 
     def test_success_fetches_javascript_stylesheet_liveness_and_durable_session(self):
@@ -61,21 +65,13 @@ class DeploymentVerificationTests(unittest.TestCase):
             verify_cloud.check_deployment(ORIGIN)
         self.assertNotIn(ORIGIN + "/api/auth/session", [call.args[0] for call in request.call_args_list])
 
-    def test_google_font_stylesheet_is_optional_and_never_replaces_build_css(self):
-        for has_build_css in (True, False):
-            resources = self.resources()
-            html = resources["/"][0]
-            if not has_build_css:
-                html = html.replace(b'<link rel="stylesheet" href="/assets/app.css">', b"")
-            resources["/"] = (html + b'<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader&amp;display=swap">', "text/html")
-            with self.subTest(has_build_css=has_build_css), \
-                    patch.object(verify_cloud, "urlopen", side_effect=self.fetch(resources)) as request:
-                if has_build_css:
-                    verify_cloud.check_deployment(ORIGIN)
-                else:
-                    with self.assertRaises(ValueError):
-                        verify_cloud.check_deployment(ORIGIN)
-                self.assertTrue(all(call.args[0].startswith(ORIGIN + "/") for call in request.call_args_list))
+    def test_missing_or_weakened_csp_fails_before_contacting_storage(self):
+        for policy in ("", CSP.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'")):
+            with self.subTest(policy=policy), \
+                    patch.object(verify_cloud, "urlopen", side_effect=self.fetch(self.resources(), policy)) as request, \
+                    self.assertRaisesRegex(ValueError, "enforced browser policy"):
+                verify_cloud.check_deployment(ORIGIN)
+            self.assertEqual([call.args[0] for call in request.call_args_list], [ORIGIN + "/"])
 
     def test_html_fallback_for_missing_javascript_is_rejected(self):
         resources = self.resources()
@@ -85,6 +81,7 @@ class DeploymentVerificationTests(unittest.TestCase):
 
     def test_external_and_absent_assets_are_rejected(self):
         for html in (b'<script src="https://other.example.test/app.js"></script>',
+                     b'<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader">',
                      b'<p>The text /assets/ alone is not a frontend build.</p>'):
             resources = self.resources()
             resources["/"] = (html, "text/html")

@@ -8,7 +8,7 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
-from backend import workbench
+from backend import authentication, workbench
 from backend.agent_tokens import AgentTokens
 from backend.workspaces import WorkspaceStore
 from tests.test_http import HttpHarness
@@ -29,6 +29,18 @@ class AgentApiTests(HttpHarness, unittest.TestCase):
     def agent(self, key, name=None, args=None, **headers):
         return self.request('POST' if name else 'GET', '/api/v1/actions/' + name if name else '/api/v1',
                             args if name else None, extra_headers={'Authorization': 'Bearer ' + key['token'], **headers})
+
+    def google_sign_in(self):
+        accounts = authentication.Accounts(workbench.get_repository())
+        user = accounts.google_login({
+            'issuer': 'https://accounts.google.com', 'subject': 'agent-key-google-fixture',
+            'email': 'google-agent@example.test', 'email_verified': True, 'email_authoritative': True,
+            'first_name': 'Google', 'last_name': 'Fixture',
+        })
+        token = accounts.issue_login(user['account_id'])
+        self.cookie = f'{authentication.COOKIE_NAME}={token}'
+        self.csrf = authentication.csrf_token(token)
+        return token
 
     def test_keys_are_hashed_shown_once_and_cannot_use_cookie_auth(self):
         key = self.key()
@@ -51,6 +63,70 @@ class AgentApiTests(HttpHarness, unittest.TestCase):
         self.csrf = csrf
         for change in ({'scopes': ['admin']}, {'days': True}, {'workspace_id': 'missing'}):
             self.assertIn(self.request('POST', '/api/agent-tokens', {**payload, **change})[0], (400, 403))
+
+    def test_google_only_key_works_with_a_recent_sign_in_and_normal_scope_checks(self):
+        login = self.google_sign_in()
+        status, spaces = self.request('GET', '/api/workspaces')
+        self.assertEqual(status, 200)
+        workspace_id = spaces['workspaces'][0]['workspace_id']
+
+        with workbench.get_repository()._connection() as connection:
+            created_at = connection.execute('SELECT created_at FROM browser_logins WHERE token_hash=?',
+                                            (authentication.token_hash(login),)).fetchone()['created_at']
+        status, keys = self.request('GET', '/api/agent-tokens')
+        self.assertEqual(status, 200)
+        self.assertEqual(keys['google_key_approval_expires_at'], created_at + 300)
+
+        payload = {'name': 'Google agent', 'workspace_id': workspace_id, 'scopes': ['reports:read'], 'days': 7}
+        self.assertEqual(self.request('POST', '/api/agent-tokens', payload,
+                                      extra_headers={'X-CSRF-Token': ''})[0], 403)
+        self.assertEqual(self.request('POST', '/api/agent-tokens', {**payload, 'scopes': ['admin']})[0], 400)
+        self.assertEqual(self.request('POST', '/api/agent-tokens', {**payload, 'workspace_id': self.workspace_id})[0], 403)
+        self.assertEqual(self.request('GET', '/api/agent-tokens')[1]['tokens'], [])
+
+        status, key = self.request('POST', '/api/agent-tokens', payload)
+        self.assertEqual(status, 201, key)
+        self.assertEqual((key['workspace_id'], key['scopes']), (workspace_id, ['reports:read']))
+        self.assertNotIn('token', self.request('GET', '/api/agent-tokens')[1]['tokens'][0])
+
+        self.cookie = self.csrf = ''
+        self.assertEqual(self.agent(key)[0], 200)
+        self.assertEqual(self.agent(key, 'list_reports', {})[0], 200)
+        self.assertEqual(self.agent(key, 'list_databases', {})[0], 403)
+
+    def test_google_only_key_requires_recent_sign_in_in_the_current_browser_session(self):
+        login = self.google_sign_in()
+        _, spaces = self.request('GET', '/api/workspaces')
+        payload = {'name': 'Google agent', 'workspace_id': spaces['workspaces'][0]['workspace_id']}
+        old_cookie, old_csrf = self.cookie, self.csrf
+        with workbench.get_repository()._connection(write=True) as connection:
+            connection.execute('UPDATE browser_logins SET created_at=? WHERE token_hash=?',
+                               (int(time.time()) - 301, authentication.token_hash(login)))
+
+        self.google_sign_in()
+        fresh_cookie, fresh_csrf = self.cookie, self.csrf
+        self.cookie, self.csrf = old_cookie, old_csrf
+        status, keys = self.request('GET', '/api/agent-tokens')
+        self.assertEqual(status, 200)
+        self.assertEqual(keys['google_key_approval_expires_at'], 0)
+        status, result = self.request('POST', '/api/agent-tokens', payload)
+        self.assertEqual(status, 403)
+        self.assertEqual(result['code'], 'google_reauthentication_required')
+        self.assertEqual(self.request('GET', '/api/agent-tokens')[1]['tokens'], [])
+
+        self.cookie, self.csrf = fresh_cookie, fresh_csrf
+        self.assertEqual(self.request('POST', '/api/agent-tokens', payload)[0], 201)
+
+    def test_linked_google_identity_does_not_replace_account_password_confirmation(self):
+        authentication.Accounts(workbench.get_repository()).link_google(self.account['account_id'], {
+            'issuer': 'https://accounts.google.com', 'subject': 'linked-agent-key-fixture',
+        })
+        status, keys = self.request('GET', '/api/agent-tokens')
+        self.assertEqual(status, 200)
+        self.assertNotIn('google_key_approval_expires_at', keys)
+        payload = {'name': 'Linked agent', 'workspace_id': self.workspace_id}
+        self.assertEqual(self.request('POST', '/api/agent-tokens', payload)[0], 400)
+        self.assertEqual(self.request('POST', '/api/agent-tokens', {**payload, 'password': self.password})[0], 201)
 
     def test_expiry_revocation_and_password_change_invalidate_keys(self):
         key = self.key()
