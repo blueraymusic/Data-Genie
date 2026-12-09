@@ -3,6 +3,7 @@ import { api } from '../lib/api';
 import { ReportOverlay } from './ReportOverlay';
 import { ReportEditor } from './ReportEditor';
 import { ReportReader } from './ReportReader';
+import { ReportVersions } from './ReportVersions';
 import { Icon } from './Icon';
 import { useEnterMotion } from '../hooks/useMotion';
 import { useLiveRefresh } from '../hooks/useLiveRefresh';
@@ -22,8 +23,11 @@ export function WorkspaceReports({
   onReportDragChange,
 }) {
   const [reports, setReports] = useState([]),
+    [deletedReports, setDeletedReports] = useState([]),
     [selected, setSelected] = useState(null),
     [overlayOpen, setOverlayOpen] = useState(false),
+    [showVersions, setShowVersions] = useState(false),
+    [restoringVersion, setRestoringVersion] = useState(false),
     [draft, setDraft] = useState(null),
     [chartEditIndex, setChartEditIndex] = useState(null),
     [goal, setGoal] = useState(''),
@@ -64,6 +68,7 @@ export function WorkspaceReports({
         if (!controller.signal.aborted) {
           loadedBase.current = base;
           setReports(data.reports || []);
+          setDeletedReports(data.deleted_reports || []);
         }
       })
       .catch((failure) => {
@@ -93,6 +98,7 @@ export function WorkspaceReports({
     setOverlayOpen(true);
     setSelected(item?.report_id || null);
     setDraft(null);
+    setShowVersions(false);
     setChartEditIndex(null);
     setAi(false);
     setError('');
@@ -253,6 +259,30 @@ export function WorkspaceReports({
       lock.current = false;
       setBusy(false);
       setActivity('');
+    }
+  }
+  async function restoreReport(item) {
+    if (disabled || lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await api(base + '/' + encodeURIComponent(item.report_id) + '/restore', {
+        method: 'POST',
+        body: { version: item.version },
+      });
+      setDeletedReports((current) =>
+        current.filter((report) => report.report_id !== item.report_id),
+      );
+      setMessage('Report restored.');
+      window.dispatchEvent(new Event('dg-workspaces-changed'));
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      lock.current = false;
+      setBusy(false);
+      setRevision((value) => value + 1);
     }
   }
   async function moveReport(item, destinationId) {
@@ -472,13 +502,32 @@ export function WorkspaceReports({
           </p>
         </div>
       )}
+      {deletedReports.length > 0 && (
+        <details className="report-deleted-library">
+          <summary>Deleted reports</summary>
+          <p className="small muted">
+            Restore brings back the last draft synced to the server. Typing that had yet to sync
+            stays in its original browser tab.
+          </p>
+          <ul>
+            {deletedReports.map((item) => (
+              <li key={item.report_id}>
+                {item.title}{' '}
+                <button className="btn" disabled={disabled} onClick={() => restoreReport(item)}>
+                  Restore
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {overlayOpen && (
         <ReportOverlay
           title={
             draft ? (draft.report_id ? 'Edit report' : 'New report') : report?.title || 'Report'
           }
           workspaceName={workspace.name}
-          busy={busy || parentBusy}
+          busy={busy || parentBusy || restoringVersion}
           dirty={hasUnsavedChanges}
           onClose={close}
         >
@@ -531,10 +580,23 @@ export function WorkspaceReports({
                     onClose={requestClose}
                   />
                 </>
+              ) : report?.can_edit && showVersions ? (
+                <ReportVersions
+                  key={report.report_id}
+                  path={base + '/' + encodeURIComponent(report.report_id) + '/versions'}
+                  onBack={() => setShowVersions(false)}
+                  onRestoring={setRestoringVersion}
+                  onRestored={(version) => {
+                    setShowVersions(false);
+                    setRevision((value) => value + 1);
+                    setMessage(`Restored as version ${version}.`);
+                  }}
+                />
               ) : report ? (
                 <ReportReader
                   {...{ report, disabled, activity, destinations }}
                   onEdit={edit}
+                  onVersions={() => setShowVersions(true)}
                   onDelete={deleteReport}
                   onDownload={downloadPdf}
                   onShare={shareReport}

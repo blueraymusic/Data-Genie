@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from .. import settings
 from .. import preview_guard
+from .. import postgres_execution
 from .network import public_addresses
 from urllib.parse import parse_qsl, unquote, urlsplit
 from uuid import UUID
@@ -139,6 +140,8 @@ class PostgresConnector:
     dialect = "postgresql"
 
     def __init__(self, config):
+        if config.get("schema_name") == postgres_execution.RECEIPT_SCHEMA:
+            raise ValueError("Choose a data schema other than the Data Genie recovery schema.")
         self.config = config
         self._schema = None
 
@@ -474,7 +477,15 @@ class PostgresConnector:
                     row[key] for key in ("triggers", "rules", "cascades", "inheritance", "custom_types", "custom_functions"))):
                 raise PermissionError("This table has database-side rules or functions. Ask the workspace owner to review and run this change.")
 
-    def execute(self, sql, operation="read", limit=500, offset=None, workspace_access=None, expected_guard=None):
+    def execution_receipt(self, execution):
+        with self.connection() as connection:
+            if postgres_execution.has_receipts(connection):
+                execution.lock_target(connection)
+                row = execution.receipt(connection)
+                return row["changes"] if row is not None else None
+
+    def execute(self, sql, operation="read", limit=500, offset=None, workspace_access=None, expected_guard=None,
+                execution=None):
         if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= 500:
             raise ValueError("Choose a result page size between 0 and 500.")
         if offset is not None and (isinstance(offset, bool) or not isinstance(offset, int) or offset < 0):
@@ -488,6 +499,14 @@ class PostgresConnector:
             # are rendered here; SQL percent literals must never become DB-API placeholders.
             statement = f"SELECT * FROM ({statement}) AS result_page LIMIT {limit + 1} OFFSET {offset or 0}"
         with self.connection(read_only=operation == "read") as connection:
+            durable_receipt = execution is not None and postgres_execution.has_receipts(connection, write=True)
+            if execution is not None:
+                connection.execute("SET LOCAL synchronous_commit = on")
+            if durable_receipt:
+                execution.lock_target(connection)
+                if execution.receipt(connection) is not None:
+                    execution.commit_started = True
+                    raise postgres_execution.unresolved()
             if operation == "write" and expected_guard is not None:
                 guard_targets = [{"table_name": name} for name in expected_guard.get("tables", {})]
                 self._lock_preview_tables(connection, guard_targets + details["targets"])
@@ -522,6 +541,10 @@ class PostgresConnector:
                 from sqlglot import exp
                 after_targets = guard_targets + [{"table_name": item.this.name} for item in root.find_all(exp.AlterRename)]
                 after = preview_guard.postgres_snapshot(connection, self.config["schema_name"], after_targets)
+            if durable_receipt:
+                execution.insert_receipt(connection, changes)
+            if execution is not None:
+                execution.commit_started = True
         if operation == "write":
             self._schema = None
         return {"rows": [{key: _value(value) for key, value in row.items()} for row in fetched[:limit]],

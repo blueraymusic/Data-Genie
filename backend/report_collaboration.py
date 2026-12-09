@@ -7,7 +7,7 @@ Unicode code points in both the browser and server.
 import json
 import time
 
-from .reports import ReportStore
+from .reports import REPORT_PRESENCE_SECONDS, ReportStore, report_event
 from .workspaces import _serialized
 
 
@@ -157,11 +157,13 @@ class ReportCollaboration(ReportStore):
     def _response(connection, report_id, after, client_id, account_id):
         live = connection.execute('SELECT * FROM report_collaboration WHERE report_id=?', (report_id,)).fetchone()
         first = connection.execute('SELECT MIN(revision) FROM report_edit_operations WHERE report_id=?', (report_id,)).fetchone()[0]
-        reset = first is not None and after < first - 1
+        restored = after < live['restored_revision']
+        reset = restored or (first is not None and after < first - 1)
         rows = connection.execute('''SELECT * FROM report_edit_operations
             WHERE report_id=? AND revision>? ORDER BY revision''', (report_id, after)).fetchall()
         now = int(time.time())
-        connection.execute('DELETE FROM report_live_editors WHERE report_id=? AND last_seen<?', (report_id, now - 15))
+        connection.execute('DELETE FROM report_live_editors WHERE report_id=? AND last_seen<?',
+                           (report_id, now - REPORT_PRESENCE_SECONDS))
         connection.execute('''INSERT INTO report_live_editors VALUES(?,?,?,?)
             ON CONFLICT(report_id,client_id) DO UPDATE SET account_id=excluded.account_id,last_seen=excluded.last_seen''',
             (report_id, client_id, account_id, now))
@@ -169,7 +171,12 @@ class ReportCollaboration(ReportStore):
             JOIN accounts a ON a.account_id=e.account_id WHERE e.report_id=? AND e.client_id<>?
             AND a.password_hash<>'!deleted' ORDER BY e.client_id''', (report_id, client_id)).fetchall()
         published = connection.execute('SELECT published FROM workspace_reports WHERE report_id=?', (report_id,)).fetchone()[0]
-        return {'document': {**dict(live), 'published': bool(published)}, 'reset': reset, 'operations': [
+        document = dict(live)
+        notice, when = document.pop('lifecycle_notice'), document.pop('notice_at')
+        document.pop('restored_revision')
+        notice = notice if when is not None and when >= now - REPORT_PRESENCE_SECONDS else None
+        return {'document': {**document, 'published': bool(published)}, 'reset': reset,
+                'restored': restored, 'lifecycle_notice': notice, 'operations': [
             {'revision': row['revision'], 'operation_id': row['operation_id'], 'field': row['field'],
              'operation': json.loads(row['operation_json'])} for row in rows],
             'collaborators': [dict(person) for person in people]}
@@ -203,13 +210,17 @@ class ReportCollaboration(ReportStore):
                      (isinstance(part, str) and 0 < len(part) <= 20000)) for part in operation):
             raise ValueError('The live edit is invalid or too large.')
         with self.repository._connection(write=True) as connection:
-            self._editable(connection, account_id, workspace_id, report_id)
+            report = self._editable(connection, account_id, workspace_id, report_id)
             live = connection.execute('SELECT * FROM report_collaboration WHERE report_id=?', (report_id,)).fetchone()
             if base > live['revision']:
                 raise ValueError('The live edit revision is ahead of this report. Reopen the editor.')
             first = connection.execute('SELECT MIN(revision) FROM report_edit_operations WHERE report_id=?', (report_id,)).fetchone()[0]
-            if first is not None and base < first - 1:
-                raise ValueError('This editing session was disconnected too long to merge safely. Your local writing is kept; copy it before reopening the live draft.')
+            if base < live['restored_revision'] or (first is not None and base < first - 1):
+                report_event(connection, report, f'conflict:revision:{live["revision"]}', 'Report edit rejected', 'Conflict')
+                message = ('A report version was restored. Your local writing is kept. Copy it before reopening the live draft.'
+                           if base < live['restored_revision'] else
+                           'This editing session was disconnected too long to merge safely. Your local writing is kept; copy it before reopening the live draft.')
+                return {'error': message}
             previous = connection.execute('SELECT * FROM report_edit_operations WHERE report_id=? AND operation_id=?',
                                           (report_id, operation_id)).fetchone()
             if previous:

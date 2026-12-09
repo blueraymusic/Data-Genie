@@ -8,6 +8,7 @@ export function ReportReader({
   disabled,
   activity,
   onEdit,
+  onVersions,
   onDelete,
   onDownload,
   onShare,
@@ -62,9 +63,18 @@ export function ReportReader({
             {activity === 'pdf' ? 'Preparing PDF…' : 'Download PDF'}
           </button>
           {report.can_edit && (
-            <button className="btn" disabled={disabled || confirmDelete} onClick={onEdit}>
-              Edit report
-            </button>
+            <>
+              <button className="btn" disabled={disabled || confirmDelete} onClick={onEdit}>
+                Edit report
+              </button>
+              <button
+                className="btn quiet"
+                disabled={disabled || confirmDelete}
+                onClick={onVersions}
+              >
+                Version history
+              </button>
+            </>
           )}
           {report.can_share && (
             <button
@@ -136,7 +146,10 @@ export function ReportReader({
         <section className="report-delete-confirm" role="alert" aria-label="Delete this report?">
           <div>
             <strong>Delete this report?</strong>
-            <p>“{report.title}” will be permanently removed for everyone in this workspace.</p>
+            <p>
+              “{report.title}” will be removed from this workspace’s report list. You can restore it
+              from Deleted reports.
+            </p>
           </div>
           <div className="report-delete-actions">
             <button
@@ -152,7 +165,7 @@ export function ReportReader({
               disabled={disabled}
               onClick={() => onDelete(report)}
             >
-              {activity === 'delete' ? 'Deleting…' : 'Delete permanently'}
+              {activity === 'delete' ? 'Deleting…' : 'Move to Deleted reports'}
             </button>
           </div>
         </section>

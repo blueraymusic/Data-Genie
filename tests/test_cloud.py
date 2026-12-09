@@ -1,15 +1,19 @@
 """Cloud boundaries: durable recovery, HTTPS, private-network blocking and packaging."""
+from contextlib import closing
 from http.cookies import SimpleCookie
 from io import BytesIO
+from multiprocessing import get_context
 from pathlib import Path
 import tempfile
 import json
 import sqlite3
+import subprocess
+import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
-from backend import cloud_state
+from backend import cloud_state, postgres_execution
 from backend import settings
 from backend import wsgi
 from backend.connections.network import public_address
@@ -52,6 +56,38 @@ class FakeStore:
             self.revision += 1
     def rollback(self): self.pending = None
     def close(self): pass
+
+
+def cloud_worker(root, revision, payload, control, action):
+    store = FakeStore()
+    store.revision, store.payload = revision, payload
+    rollback = store.rollback
+
+    def pause_after_rollback():
+        rollback()
+        control.send("rolled back")
+        if not control.poll(10):
+            raise TimeoutError("waited for cleanup")
+        control.recv()
+
+    if action == "fail":
+        store.rollback = pause_after_rollback
+    with patch.dict("os.environ", {"GENIE_DATA_DIR": str(root)}), \
+            patch.object(cloud_state, "connect", return_value=store), \
+            patch.object(cloud_state, "binary_payload", side_effect=lambda value: value):
+        control.send("starting")
+        try:
+            with cloud_state.transaction():
+                if action == "read":
+                    control.send((root / "account.sqlite3").read_bytes())
+                else:
+                    (root / "account.sqlite3").write_bytes(b"uncommitted")
+                    if action == "crash":
+                        control.send("dirty")
+                        control.recv()
+                    raise cloud_state.StateLimit("fixture failure")
+        except cloud_state.StateLimit:
+            control.send("cleaned")
 
 
 class CloudStateTests(unittest.TestCase):
@@ -116,6 +152,156 @@ class CloudStateTests(unittest.TestCase):
         self.assertIn("stage=commit", logged.output[0])
         self.assertNotIn("private connection", logged.output[0])
         self.assertEqual((self.root / "account.sqlite3").read_bytes(), b"before")
+
+    def start_worker(self, action):
+        context = get_context("spawn")
+        control, worker = context.Pipe()
+        process = context.Process(target=cloud_worker, args=(
+            self.root, self.store.revision, self.store.payload, worker, action))
+        process.start()
+        worker.close()
+        self.addCleanup(control.close)
+        def stop():
+            if process.is_alive():
+                process.kill()
+            process.join(10)
+            process.close()
+        self.addCleanup(stop)
+        self.assertEqual(self.worker_message(control), "starting")
+        return process, control
+
+    def worker_message(self, control):
+        self.assertTrue(control.poll(10), "Worker timed out")
+        return control.recv()
+
+    def test_rollback_cleanup_holds_the_scratch_lock_across_processes(self):
+        with cloud_state.transaction():
+            (self.root / "account.sqlite3").write_bytes(b"committed")
+        failing, first = self.start_worker("fail")
+        self.assertEqual(self.worker_message(first), "rolled back")
+        also_failing, second = self.start_worker("fail")
+        self.assertFalse(second.poll(0.25))
+        first.send("continue")
+        self.assertEqual(self.worker_message(first), "cleaned")
+        self.assertEqual(self.worker_message(second), "rolled back")
+        reader, third = self.start_worker("read")
+        self.assertFalse(third.poll(0.25))
+        second.send("continue")
+        self.assertEqual(self.worker_message(second), "cleaned")
+        self.assertEqual(self.worker_message(third), b"committed")
+        for process in (failing, also_failing, reader):
+            process.join(10)
+            self.assertEqual(process.exitcode, 0)
+
+    def test_worker_death_invalidates_a_survivors_cached_revision(self):
+        path = self.root / "account.sqlite3"
+        with cloud_state.transaction():
+            path.write_bytes(b"committed")
+        process, control = self.start_worker("crash")
+        self.assertEqual(self.worker_message(control), "dirty")
+        process.kill()
+        process.join(10)
+        self.assertEqual(path.read_bytes(), b"uncommitted")
+        with cloud_state.transaction():
+            self.assertEqual(path.read_bytes(), b"committed")
+
+    def test_scratch_lock_has_a_retry_safe_timeout(self):
+        with cloud_state.scratch_lock(self.root), patch.object(cloud_state, "SCRATCH_LOCK_SECONDS", 0.01), \
+                self.assertRaises(cloud_state.StateUnavailable) as failure:
+            with cloud_state.transaction():
+                self.fail("A request entered while scratch storage was locked.")
+        self.assertTrue(failure.exception.retry_safe)
+        with cloud_state.transaction():
+            (self.root / "state").write_text("usable")
+
+    def test_hosted_execution_intent_commits_independently_of_workspace_rollback(self):
+        journal = Mock()
+        journal.cursor.return_value.fetchone.return_value = None
+        execution = postgres_execution.Execution(
+            None, {"session_id": "fixture", "connection_id": "fixture-connection"},
+            {"command_id": 1, "confirmation_token": "fixture-token"},
+            {"host": "example.test", "port": 5432, "dbname": "fixture", "schema_name": "public", "user": "fixture"})
+        with patch.object(cloud_state, "connect", side_effect=[self.store, journal]), \
+                self.assertRaises(cloud_state.StateLimit):
+            with cloud_state.transaction():
+                self.assertTrue(execution.reserve())
+                journal.commit.assert_called_once_with()
+                (self.root / "uncommitted").write_text("discard this")
+                raise cloud_state.StateLimit("rollback fixture")
+        journal.commit.assert_called_once_with()
+        journal.rollback.assert_not_called()
+        self.assertIsNone(self.store.payload)
+        self.assertFalse((self.root / "uncommitted").exists())
+
+    def test_corrupt_snapshot_is_rejected_before_replacing_cached_files(self):
+        cloud_state.scratch_root(self.root)
+        scratch = self.root / "keep"
+        scratch.write_text("safe")
+        payload = BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("replacement", b"example-archive-content")
+        corrupt = payload.getvalue().replace(b"example-archive-content", b"damaged-archive-content")
+        with self.assertRaises(zipfile.BadZipFile):
+            cloud_state.restore(self.root, corrupt)
+        self.assertEqual(scratch.read_text(), "safe")
+        self.assertFalse((self.root / "replacement").exists())
+
+    def test_committed_wal_survives_worker_exit_and_snapshot_restore(self):
+        cloud_state.scratch_root(self.root)
+        database = self.root / "managed.sqlite3"
+        worker = """
+import os
+import sqlite3
+import sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA journal_mode=WAL')
+db.execute('PRAGMA wal_autocheckpoint=0')
+db.execute('CREATE TABLE example(id INTEGER)')
+db.execute('INSERT INTO example VALUES(7)')
+db.commit()
+db.execute('INSERT INTO example VALUES(9)')
+os._exit(75)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", worker, str(database)], timeout=10)
+        self.assertEqual(result.returncode, 75)
+        self.assertTrue(database.with_suffix(".sqlite3-wal").is_file())
+        payload = cloud_state.snapshot(self.root)
+        recovered = self.root.parent / "recovered" / "data-genie"
+        cloud_state.restore(recovered, payload)
+        with closing(sqlite3.connect(recovered / database.name)) as restored:
+            self.assertEqual(restored.execute("SELECT id FROM example").fetchall(), [(7,)])
+            self.assertEqual(restored.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(restored.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+
+    def test_wal_reader_backup_checkpoint_and_quiescent_cloud_restore(self):
+        cloud_state.scratch_root(self.root)
+        database = self.root / "managed.sqlite3"
+        downloaded = self.root.parent / "backup.sqlite3"
+        with closing(sqlite3.connect(database)) as writer, closing(sqlite3.connect(database)) as reader:
+            writer.execute("CREATE TABLE records(id INTEGER PRIMARY KEY)")
+            writer.execute("INSERT INTO records VALUES(1)")
+            writer.commit()
+            self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute("SELECT id FROM records").fetchall(), [(1,)])
+            writer.execute("INSERT INTO records VALUES(2)")
+            writer.commit()
+            self.assertEqual(reader.execute("SELECT id FROM records").fetchall(), [(1,)])
+            with closing(sqlite3.connect(downloaded)) as backup:
+                writer.backup(backup)
+                self.assertEqual(backup.execute("SELECT id FROM records").fetchall(), [(1,), (2,)])
+            payload = cloud_state.snapshot(self.root)
+            with zipfile.ZipFile(BytesIO(payload)) as archive:
+                self.assertIn("managed.sqlite3-wal", archive.namelist())
+            self.assertEqual(writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone(), (0, 1, 0))
+            reader.rollback()
+            self.assertEqual(writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+        cloud_state.restore(self.root, payload)
+        with closing(sqlite3.connect(database)) as restored:
+            self.assertEqual(restored.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(restored.execute("SELECT id FROM records").fetchall(), [(1,), (2,)])
+            self.assertEqual(restored.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
 
     def test_connection_failure_does_not_run_user_work_and_can_be_retried(self):
         with patch.object(cloud_state, "connect", side_effect=OSError("private password detail")), \

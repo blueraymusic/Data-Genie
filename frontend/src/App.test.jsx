@@ -112,6 +112,37 @@ afterEach(() => {
 });
 
 describe('React pages and account flow', () => {
+  it('opens local observability from Databases and returns through workspace navigation', async () => {
+    history.replaceState({}, '', '/databases');
+    fetch.mockImplementation((path) =>
+      response(
+        path === '/api/auth/session'
+          ? { user, csrf_token: 'csrf-test' }
+          : path === '/api/workspaces'
+            ? { workspaces: [{ workspace_id: 'local', name: 'Test workspace', role: 'owner' }] }
+            : path === '/api/workspaces/local/observability'
+              ? { events: [], end: Date.now(), active: { editors: 0, reports: 0, sessions: 0 } }
+              : { sessions: [] },
+      ),
+    );
+    const events = userEvent.setup();
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Choose your database.' }, { timeout: 4000 });
+    await events.click(screen.getByRole('link', { name: 'Developer observability' }));
+    await screen.findByRole('heading', { name: 'Developer observability' }, { timeout: 4000 });
+    await screen.findByText('No events have been recorded for this workspace.');
+    expect(screen.queryByText('Synthetic test events')).toBeNull();
+    await events.click(screen.getByRole('button', { name: 'Open user menu' }));
+    await events.click(screen.getByRole('button', { name: 'Account & preferences' }));
+    await screen.findByRole('heading', { name: 'Account & preferences' });
+    await events.click(screen.getByRole('button', { name: 'Open user menu' }));
+    await events.click(screen.getByRole('button', { name: 'Developer observability' }));
+    await screen.findByText('No events have been recorded for this workspace.');
+    const navigation = within(screen.getByRole('navigation', { name: 'Main navigation' }));
+    await events.click(navigation.getByRole('button', { name: 'Databases' }));
+    await screen.findByRole('heading', { name: 'Choose your database.' });
+  });
+
   it.each([
     ['/databases', false, 'Choose your database.'],
     ['/databases', true, 'Your databases'],

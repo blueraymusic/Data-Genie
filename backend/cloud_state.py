@@ -11,9 +11,10 @@ from pathlib import PurePosixPath
 from pathlib import Path
 import hashlib
 import logging
+import os
 import shutil
-import threading
 import tempfile
+import time
 import zipfile
 
 from . import settings
@@ -32,7 +33,9 @@ class StateLimit(StateUnavailable):
 MAX_STATE_BYTES = 64 * 1024 * 1024
 MAX_STATE_FILES = 256
 SCRATCH_MARKER = ".cloud-scratch"
-_lock = threading.RLock()
+CLEAN_MARKER = ".cloud-clean"
+LOCAL_FILES = {SCRATCH_MARKER, CLEAN_MARKER}
+SCRATCH_LOCK_SECONDS = 10
 _version = None
 _store_identity = None
 
@@ -78,10 +81,45 @@ def scratch_root(root):
     if settings.ROOT == root or settings.ROOT in root.parents or root in settings.ROOT.parents:
         raise StateUnavailable("Cloud scratch storage must be outside the project.")
     marker = root / SCRATCH_MARKER
+    if marker.is_symlink():
+        raise StateUnavailable("Cloud scratch marker cannot be a symbolic link.")
     if root.exists() and any(root.iterdir()) and not marker.is_file():
         raise StateUnavailable("Refusing to overwrite an unmarked data directory.")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     marker.touch(mode=0o600, exist_ok=True)
+
+
+@contextmanager
+def scratch_lock(root):
+    # The marker's inode is kept across restores. The OS releases the lock
+    # on process exit, even if Python never runs the transaction cleanup.
+    import fcntl
+
+    try:
+        scratch_root(root)
+        descriptor = os.open(root / SCRATCH_MARKER, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        log_failure("scratch_lock", False, error)
+        raise StateUnavailable("Cloud scratch storage is temporarily unavailable.", retry_safe=True) from None
+    try:
+        deadline = time.monotonic() + SCRATCH_LOCK_SECONDS
+        try:
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise StateUnavailable("Cloud storage is busy. No request was run. Try again shortly.",
+                                               retry_safe=True) from None
+                    time.sleep(min(remaining, 0.05))
+        except OSError as error:
+            log_failure("scratch_lock", False, error)
+            raise StateUnavailable("Cloud scratch storage is temporarily unavailable.", retry_safe=True) from None
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def state_files(root):
@@ -89,7 +127,8 @@ def state_files(root):
     paths = list(root.rglob("*"))
     if any(path.is_symlink() for path in paths):
         raise StateLimit("The free workspace file limit has been reached.")
-    files = sorted(path for path in paths if path.is_file())
+    files = sorted(path for path in paths if path.is_file()
+                   and not (path.parent == root and path.name == CLEAN_MARKER))
     if len(files) > MAX_STATE_FILES:
         raise StateLimit("The free workspace file limit has been reached.")
     if sum(path.stat().st_size for path in files) > MAX_STATE_BYTES:
@@ -127,12 +166,13 @@ def restore(root, payload):
                         or not path.parts or item.is_dir() or (item.external_attr >> 16) & 0o170000 == 0o120000):
                     raise StateUnavailable("The stored workspace contains an invalid path.")
                 contents = archive.read(item)
-                if path.parts != (SCRATCH_MARKER,):
+                if not (len(path.parts) == 1 and path.name in LOCAL_FILES):
                     entries.append((path, contents))
     # Keep the local ownership marker in place so an interrupted restore
     # can be retried safely even if some cached files have been replaced.
+    (root / CLEAN_MARKER).unlink(missing_ok=True)
     for child in root.iterdir():
-        if child.name == SCRATCH_MARKER:
+        if child.name in LOCAL_FILES:
             continue
         if child.is_dir() and not child.is_symlink():
             shutil.rmtree(child)
@@ -196,7 +236,8 @@ def transaction():
     if not settings.public_url() or not settings.value("GENIE_CONNECTION_KEY"):
         raise StateUnavailable("Cloud HTTPS origin and encryption key must be configured.")
     identity = (str(root), settings.value("GENIE_SQL_HOST"), settings.value("GENIE_SQL_DATABASE"))
-    with _lock:
+    with scratch_lock(root):
+        clean = root / CLEAN_MARKER
         connection = None
         previous = None
         changed = False
@@ -218,7 +259,11 @@ def transaction():
             if row is None:
                 cursor.execute("INSERT INTO dbo.data_genie_state(id,revision,payload) VALUES(1,0,NULL)")
             stage = "restore"
-            if _version != revision or _store_identity != identity:
+            reload = not clean.is_file() or _version != revision or _store_identity != identity
+            # Invalidate before restore or request work. An interrupted operation
+            # must reload the authoritative snapshot even at the same revision.
+            clean.unlink(missing_ok=True)
+            if reload:
                 restore(root, previous)
                 _version, _store_identity = revision, identity
             # Compare file contents rather than ZIP timestamps.
@@ -235,6 +280,11 @@ def transaction():
             stage = "commit"
             connection.commit()
             _version = revision + int(changed)
+            try:
+                clean.touch(mode=0o600)
+            except OSError as error:
+                # The commit succeeded. A missing marker forces a reload.
+                log_failure("mark_clean", work_started, error)
         except StateUnavailable:
             _version = None
             _discard_failed_transaction(connection, root, previous, loaded, work_started)

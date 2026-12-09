@@ -45,7 +45,7 @@ class AccountDeletion:
                     'members': [dict(member) for member in connection.execute('''SELECT a.account_id,a.first_name,a.last_name,a.email
                         FROM workspace_members m JOIN accounts a USING(account_id) WHERE m.workspace_id=? AND m.account_id<>?''', (row['workspace_id'], account_id))],
                 } for row in connection.execute("SELECT * FROM workspaces WHERE owner_account_id=? AND kind='team'", (account_id,))],
-                'shared_reports': connection.execute('''SELECT COUNT(*) FROM workspace_reports WHERE published=1
+                'shared_reports': connection.execute('''SELECT COUNT(*) FROM workspace_reports WHERE published=1 AND deleted_at IS NULL
                     AND (author_id=? OR workspace_id IN (SELECT workspace_id FROM delete_workspaces))''', (account_id,)).fetchone()[0],
             }
 
@@ -109,12 +109,14 @@ class AccountDeletion:
                 connection.execute('''DELETE FROM report_collaboration WHERE report_id IN (
                     SELECT report_id FROM workspace_reports WHERE author_id=?
                     OR workspace_id IN (SELECT workspace_id FROM delete_workspaces))''', (account_id,))
+                connection.execute('DELETE FROM workspace_reports WHERE author_id=? AND deleted_at IS NOT NULL',
+                                   (account_id,))
                 cursor = connection.execute("INSERT INTO accounts(first_name,last_name,email,password_hash,created_at) VALUES('Deleted','account',?,'!deleted',?)", ('deleted-' + secrets.token_hex(16) + '@accounts.invalid', int(time.time())))
                 tombstone = cursor.lastrowid
                 connection.execute('UPDATE workspace_reports SET author_id=? WHERE author_id=?', (tombstone, account_id))
                 connection.execute('''UPDATE workspaces SET owner_account_id=?,archived_at=?
                     WHERE workspace_id IN (SELECT workspace_id FROM delete_workspaces) AND kind='team'
-                    AND EXISTS(SELECT 1 FROM workspace_reports r WHERE r.workspace_id=workspaces.workspace_id )
+                    AND EXISTS(SELECT 1 FROM workspace_reports r WHERE r.workspace_id=workspaces.workspace_id AND r.deleted_at IS NULL)
                     AND EXISTS(SELECT 1 FROM workspace_members m WHERE m.workspace_id=workspaces.workspace_id AND m.account_id<>?)''', (tombstone, int(time.time()), account_id))
                 connection.execute("INSERT INTO workspace_members(workspace_id,account_id,role,joined_at) SELECT workspace_id,?,'owner',? FROM workspaces WHERE owner_account_id=?", (tombstone, int(time.time()), tombstone))
                 # Private drafts in an archived owned workspace have no remaining

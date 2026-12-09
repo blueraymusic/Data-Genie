@@ -21,6 +21,7 @@ function HistoryCommand({
   workbench,
   accessSession,
   onDecide,
+  onUndo,
 }) {
   const pending = command.requires_confirmation && command.status === 'pending';
   const [expanded, setExpanded] = useState(Boolean(pending && active));
@@ -47,13 +48,32 @@ function HistoryCommand({
             canExport={databaseAccess(accessSession).permissions.export}
             permitted={canConfirmCommand(workbench.session, command)}
           />
+          {command.can_undo && active && (
+            <button
+              type="button"
+              className="btn quiet"
+              disabled={workbench.busy || workbench.pending || workbench.workingCommands.size > 0}
+              onClick={() => onUndo(command)}
+            >
+              Prepare undo
+            </button>
+          )}
         </div>
       )}
     </details>
   );
 }
 
-function HistoryEntry({ request, active, id, workbench, accessSession, onDecide, onReuse }) {
+function HistoryEntry({
+  request,
+  active,
+  id,
+  workbench,
+  accessSession,
+  onDecide,
+  onReuse,
+  onUndo,
+}) {
   const text = request.text.replace(/\s+/g, ' ').trim();
   const shortened = text.length > 220 || request.text.includes('\n');
   const [fullRequest, setFullRequest] = useState(false);
@@ -96,6 +116,7 @@ function HistoryEntry({ request, active, id, workbench, accessSession, onDecide,
             workbench,
             accessSession,
             onDecide,
+            onUndo,
           }}
           sessionId={id}
         />
@@ -296,9 +317,25 @@ export default function HistoryPage({ workbench, onReuse }) {
       events: ['dg-databases-changed'],
     },
   );
-  async function decide(command, decline) {
-    await workbench.decide(command, decline);
+  async function decide(command, decline, reconcile) {
+    if (reconcile) await workbench.decide(command, false, true);
+    else await workbench.decide(command, decline);
     setRevision((value) => value + 1);
+  }
+  async function prepareUndo(command) {
+    try {
+      await api('/api/commands/prepare-undo', {
+        method: 'POST',
+        sessionId: id,
+        body: { command_id: command.command_id },
+      });
+      setFilters({ search: '', operation: '' });
+      setOperation('');
+      setOffset(0);
+      setRevision((value) => value + 1);
+    } catch (failure) {
+      setError(failure.message);
+    }
   }
   async function reviewAgentSession() {
     setError('');
@@ -494,6 +531,7 @@ export default function HistoryPage({ workbench, onReuse }) {
               accessSession={target === id ? workbench.session : current}
               active={target === id}
               onDecide={decide}
+              onUndo={prepareUndo}
             />
           ))
         )}

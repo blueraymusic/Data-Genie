@@ -46,6 +46,7 @@ export function useReportCollaboration({ base, enabled, draft, setDraft }) {
       ready: true,
       pending: state.pending.length > 0,
       collaborators: state.collaborators,
+      lifecycleNotice: state.lifecycleNotice,
       error: state.error || '',
     });
   }, []);
@@ -87,6 +88,7 @@ export function useReportCollaboration({ base, enabled, draft, setDraft }) {
       if (!data.document)
         throw new Error('Live editing is unavailable. Your writing is kept here.');
       state.collaborators = data.collaborators || [];
+      state.lifecycleNotice = data.lifecycle_notice;
       if (!state.confirmed) {
         state.confirmed = { ...data.document };
         publish(state);
@@ -96,7 +98,9 @@ export function useReportCollaboration({ base, enabled, draft, setDraft }) {
         if (state.pending.length) {
           state.blocked = true;
           throw new Error(
-            'This editing session was disconnected too long to merge safely. Your local writing is kept; copy it before reopening the live draft.',
+            data.restored
+              ? 'A report version was restored. Your local writing is kept. Copy it before reopening the live draft.'
+              : 'This editing session was disconnected too long to merge safely. Your local writing is kept; copy it before reopening the live draft.',
           );
         }
         state.confirmed = { ...data.document };

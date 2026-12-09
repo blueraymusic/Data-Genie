@@ -750,6 +750,51 @@
   line-height: 1.6;
   margin-bottom: 0;
 }
+.workspace-page .report-deleted-library {
+  margin-block: 16px;
+  padding: 0 16px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--paper);
+}
+.workspace-page .report-deleted-library summary {
+  padding-block: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.workspace-page .report-deleted-library ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.workspace-page .report-deleted-library li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 8px 0;
+  border-top: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+.workspace-page .report-version-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  gap: 12px;
+  margin-block: 16px;
+}
+.workspace-page .report-version-panel {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--paper);
+}
+.workspace-page .report-version-text {
+  margin-top: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 @media (max-width: 900px) {
   .workspace-page .report-editor-layout {
     grid-template-columns: 218px minmax(0, 1fr);

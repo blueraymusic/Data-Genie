@@ -182,6 +182,7 @@ export function Confirmation({
   onDecide,
   busy = false,
   permitted = true,
+  recoveryAction,
 }) {
   const [typed, setTyped] = useState('');
   const operation = operationOf(command),
@@ -220,14 +221,16 @@ export function Confirmation({
       tabIndex="-1"
     >
       <b>
-        {dropsColumn
-          ? `This will delete a column and its values from ${target}.`
-          : drop
-            ? `This will drop table ${target}.`
-            : ['DELETE', 'UPDATE', 'INSERT', 'REPLACE'].includes(operation) &&
-                Number.isInteger(count)
-              ? `This will ${action.toLowerCase()} ${count} ${count === 1 ? 'row' : 'rows'} ${operation === 'DELETE' ? 'from' : operation === 'INSERT' ? 'to' : 'in'} ${target}.`
-              : `This will ${operation === 'SELECT' ? 'read' : 'change'} ${target}.`}
+        {command.undo_of
+          ? `Restore the previous value from command ${command.undo_of}.`
+          : dropsColumn
+            ? `This will delete a column and its values from ${target}.`
+            : drop
+              ? `This will drop table ${target}.`
+              : ['DELETE', 'UPDATE', 'INSERT', 'REPLACE'].includes(operation) &&
+                  Number.isInteger(count)
+                ? `This will ${action.toLowerCase()} ${count} ${count === 1 ? 'row' : 'rows'} ${operation === 'DELETE' ? 'from' : operation === 'INSERT' ? 'to' : 'in'} ${target}.`
+                : `This will ${operation === 'SELECT' ? 'read' : 'change'} ${target}.`}
       </b>
       <p>
         Review this change before you continue.
@@ -265,11 +268,12 @@ export function Confirmation({
           }
           onClick={() => onDecide(command, false)}
         >
-          {busy ? 'Working…' : label}
+          {busy ? 'Working…' : command.undo_of ? 'Confirm undo' : label}
         </button>
         <button className="btn" disabled={busy} onClick={() => onDecide(command, true)}>
           Don’t run
         </button>
+        {recoveryAction}
       </div>
     </div>
   );
@@ -289,9 +293,21 @@ export function CommandOutput({
   if (command.error || command.status === 'failed')
     return <p className="err">{command.error || 'This command failed.'}</p>;
   if (command.status === 'declined') return <p className="notrun">Not run. You declined this.</p>;
+  const checkStatus = actionable && permitted && command.can_reconcile && onDecide && (
+    <button
+      className={command.status === 'pending' ? 'btn quiet' : 'btn'}
+      disabled={busy}
+      onClick={() => onDecide(command, false, true)}
+    >
+      Check execution status
+    </button>
+  );
   if (command.requires_confirmation && command.status === 'pending')
     return actionable ? (
-      <Confirmation {...{ command, predecessors, onDecide, busy, permitted }} />
+      <Confirmation
+        {...{ command, predecessors, onDecide, busy, permitted }}
+        recoveryAction={checkStatus}
+      />
     ) : (
       <p className="muted">
         This command was not executed. Prepare the request in your current session to review it.
@@ -299,7 +315,10 @@ export function CommandOutput({
     );
   if (['pending', 'running'].includes(command.status))
     return (
-      <p className="muted">Waiting for the command to finish. Check History before retrying.</p>
+      <>
+        <p className="muted">Waiting for the command to finish. Check History before retrying.</p>
+        {checkStatus}
+      </>
     );
   return (
     <ResultOutput
