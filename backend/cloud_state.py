@@ -31,6 +31,7 @@ class StateLimit(StateUnavailable):
 
 MAX_STATE_BYTES = 64 * 1024 * 1024
 MAX_STATE_FILES = 256
+SCRATCH_MARKER = ".cloud-scratch"
 _lock = threading.RLock()
 _version = None
 _store_identity = None
@@ -76,7 +77,7 @@ def scratch_root(root):
         raise StateUnavailable("Use a dedicated temporary data-genie directory for cloud scratch storage.")
     if settings.ROOT == root or settings.ROOT in root.parents or root in settings.ROOT.parents:
         raise StateUnavailable("Cloud scratch storage must be outside the project.")
-    marker = root / ".cloud-scratch"
+    marker = root / SCRATCH_MARKER
     if root.exists() and any(root.iterdir()) and not marker.is_file():
         raise StateUnavailable("Refusing to overwrite an unmarked data directory.")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -125,9 +126,14 @@ def restore(root, payload):
                 if (path.is_absolute() or ".." in path.parts or "\\" in item.filename
                         or not path.parts or item.is_dir() or (item.external_attr >> 16) & 0o170000 == 0o120000):
                     raise StateUnavailable("The stored workspace contains an invalid path.")
-                entries.append((path, archive.read(item)))
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                contents = archive.read(item)
+                if path.parts != (SCRATCH_MARKER,):
+                    entries.append((path, contents))
+    # Keep the local ownership marker in place so an interrupted restore
+    # can be retried safely even if some cached files have been replaced.
     for child in root.iterdir():
+        if child.name == SCRATCH_MARKER:
+            continue
         if child.is_dir() and not child.is_symlink():
             shutil.rmtree(child)
         else:
@@ -137,7 +143,6 @@ def restore(root, payload):
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination.write_bytes(content)
         destination.chmod(0o600)
-    (root / ".cloud-scratch").touch(mode=0o600, exist_ok=True)
     from . import workbench
     workbench._repositories.clear()
 

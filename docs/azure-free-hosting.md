@@ -106,6 +106,8 @@ Keep the approved SQL plan while diagnosing an error. Basic does not pause at a 
 
 App Service's shared `/home` mount cannot safely provide the SQLite locking this app needs. Hosted SQLite runs in `/tmp/data-genie` instead. `backend/cloud_state.py` stores bounded snapshots in Azure SQL, locks the state during an API request, and commits it before releasing the response. A replacement worker restores it before handling account/data requests. A storage error never silently falls back to an empty ephemeral database.
 
+If sign-in reports **Refusing to overwrite an unmarked data directory**, restart the Azure App Service to get a fresh container. Keep `GENIE_DATA_DIR` at `/tmp/data-genie` so saved database paths still resolve after Azure SQL restores the snapshot. Recheck `/api/auth/session` and expect HTTP 200 before trying to log in.
+
 This adapter serializes requests and limits the whole installation to **64 MiB of expanded app state and 256 files**, including accounts, history, and uploaded databases. It is intended for a small student demo. Larger workloads need a relational repository/object-storage redesign and a separate capacity/cost decision. External PostgreSQL changes and app-history storage are separate transactions; after a connection/storage error, inspect History and the external database before repeating a change.
 
 Uploaded SQLite files use working copies. Hosted PostgreSQL requires a public hostname with verified TLS; private, loopback, and cloud-metadata addresses are blocked. A PostgreSQL database on your laptop is not directly reachable from this hosted site. Local mode keeps supporting local PostgreSQL connections.

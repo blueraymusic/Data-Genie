@@ -86,6 +86,22 @@ class CloudStateTests(unittest.TestCase):
         with cloud_state.transaction():
             self.assertEqual((self.root / "account.sqlite3").read_bytes(), b"saved account and history")
 
+    def test_interrupted_restore_preserves_scratch_marker_and_can_retry(self):
+        database = self.root / "databases" / "account.sqlite3"
+        with cloud_state.transaction():
+            database.parent.mkdir()
+            database.write_bytes(b"committed state")
+        database.write_bytes(b"stale scratch state")
+        entries = sorted(self.root.iterdir())
+        with patch.object(Path, "iterdir", side_effect=lambda: iter(entries)), \
+                patch.object(cloud_state.shutil, "rmtree", side_effect=OSError("interrupted cleanup")):
+            with self.assertRaisesRegex(OSError, "interrupted cleanup"):
+                cloud_state.restore(self.root, self.store.payload)
+        self.assertTrue((self.root / ".cloud-scratch").is_file())
+        cloud_state._version = None
+        with cloud_state.transaction():
+            self.assertEqual(database.read_bytes(), b"committed state")
+
     def test_unacknowledged_write_is_rolled_back_and_error_is_sanitized(self):
         with cloud_state.transaction():
             (self.root / "account.sqlite3").write_bytes(b"before")
