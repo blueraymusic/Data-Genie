@@ -166,7 +166,7 @@ export function ReportEditor({
                 {!live.ready
                   ? 'Connecting live draft…'
                   : live.error
-                    ? 'Sync interrupted · Your writing is kept here'
+                    ? 'Sync interrupted · Unsynced typing stays in this tab'
                     : live.pending
                       ? 'Live draft · Syncing typing…'
                       : 'Live draft · All typing synced'}
@@ -186,6 +186,12 @@ export function ReportEditor({
                 the reviewed version.
               </small>
               {live.error && <p role="alert">{live.error}</p>}
+              {(live.lifecycleNotice === 'delete' || live.lifecycleNotice === 'move') && (
+                <p role="status">
+                  Someone tried to {live.lifecycleNotice} this report while you were editing. Your
+                  draft is still open.
+                </p>
+              )}
             </div>
           ) : (
             !draft.report_id && (

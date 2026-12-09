@@ -18,6 +18,8 @@ import uuid
 
 from . import keywords
 from . import preview_guard
+from . import sqlite_undo
+from . import postgres_execution
 from . import gemini_provider
 from .request_validation import RequestClarification, validate_request, awaiting_answer
 from .request_context import contextual_read, recovery_choices
@@ -316,13 +318,14 @@ def _authorize_sql(sql):
                          read_only=bool(_connector.get() and _connector.get().config["read_only"]))
 
 
-def execute_sql(sql, operation, expected_guard=None):
+def execute_sql(sql, operation, expected_guard=None, execution=None, snapshot_command_id=None):
     with AUTHORIZATION_LOCK:
         access = _authorize_sql(sql)
         if _connector.get() is not None:
             return _connector.get().execute(sql, operation,
                 **({"workspace_access": access} if access and access["role"] != "owner" else {}),
-                **({"expected_guard": expected_guard} if expected_guard is not None else {}))
+                **({"expected_guard": expected_guard} if expected_guard is not None else {}),
+                **({"execution": execution} if execution is not None else {}))
         with db(readonly=(operation == "read")) as connection:
             if operation == "write" and expected_guard is not None:
                 connection.execute("BEGIN IMMEDIATE")
@@ -334,12 +337,19 @@ def execute_sql(sql, operation, expected_guard=None):
                 guard_targets = [{"table_name": name} for name in expected_guard.get("tables", {})]
                 actual = preview_guard.sqlite_snapshot(connection, guard_targets)
                 preview_guard.verify(expected_guard, actual, details["targets"])
+            snapshot = None
+            if (snapshot_command_id is not None and details["operation"] == "UPDATE" and
+                    sqlite_undo.permitted(access, _path(), (DATABASE_DIRECTORY, UPLOAD_DIRECTORY))):
+                snapshot = sqlite_undo.capture(connection, sql)
             with sqlite_permissions(connection, access, sql):
                 if operation == "read":
                     _protect_readonly(connection)
                 result = execute(connection, sql, operation, commit=expected_guard is None)
             if operation == "write" and expected_guard is not None:
                 result["_guard_after"] = preview_guard.sqlite_snapshot(connection, guard_targets)
+                if snapshot and result["changes"] == 1:
+                    sqlite_undo.save(get_repository(), snapshot_command_id, access["workspace_id"], snapshot,
+                                     result["_guard_after"])
             return result
 
 
@@ -608,17 +618,33 @@ def history_for_session(session_id, search="", operation=None, history_session_i
     if current.get("account_id") != target.get("account_id"):
         raise ValueError("That history belongs to a different account.")
     with AUTHORIZATION_LOCK:
-        session_access(repository, target)
+        access = session_access(repository, target)
         requests = repository.history(target_id, search=search, operation=operation, limit=limit, offset=offset,
                                       request_id=request_id, pending_only=pending_only)
+    if target_id == session_id and not target["ended_at"] and not target.get("connection_id"):
+        can_undo = set()
+        if sqlite_undo.permitted(access, target["path"], (DATABASE_DIRECTORY, UPLOAD_DIRECTORY)):
+            can_undo = sqlite_undo.available(repository, access["workspace_id"])
+        for request in requests:
+            for command in request["commands"]:
+                if command.get("undo_of") and command["status"] == "pending":
+                    command["preview"] = {"table": command["targets"][0]["table_name"], "affected_rows": 1}
+                if command["command_id"] in can_undo and command["status"] == "executed":
+                    command["can_undo"] = True
+    if target.get("connection_id") and target_id == session_id and current["ended_at"] is None:
+        for request in requests:
+            for command in request["commands"]:
+                if command["requires_confirmation"] and command["status"] in {"pending", "running"}:
+                    command["can_reconcile"] = True
     # A restored confirmation must show a fresh preview, including after reload.
     pending_commands = [command for request in requests for command in request["commands"]
-                        if command["status"] == "pending" and command["requires_confirmation"]]
+                        if command["status"] == "pending" and command["requires_confirmation"] and not command.get("undo_of")]
     if refresh_pending and pending_commands and target_id == session_id and current["ended_at"] is None:
         try:
             with session_scope(session_id), _lock(current["path"]):
                 for request in requests:
-                    pending = [command for command in request["commands"] if command["status"] == "pending" and command["requires_confirmation"]]
+                    pending = [command for command in request["commands"] if command["status"] == "pending"
+                               and command["requires_confirmation"] and not command.get("undo_of")]
                     if not pending:
                         continue
                     try:
@@ -655,20 +681,87 @@ def _run_command(session_id, command_id, token=None, summary=None, visualization
         return _run_authorized_command(session_id, command_id, token, summary, visualization, chart)
 
 
-def _run_authorized_command(session_id, command_id, token=None, summary=None, visualization=None, chart=None):
+def _reconcile_postgres(repository, command, token, connector, execution):
+    if command["status"] == "executed" and command["result"]:
+        return command["result"]["payload"]
+    if command["status"] not in {"pending", "running"}:
+        raise RepositoryError("This command has already been handled.")
+    try:
+        reserved, changes = execution.outcome()
+        if reserved and changes is None:
+            changes = connector.execution_receipt(execution)
+            if changes is not None:
+                execution.record(changes)
+    except Exception:
+        raise postgres_execution.unresolved() from None
+    if not reserved:
+        raise ConnectionFailure("No recoverable execution record was found for this preview.",
+                                "postgres_recovery_missing", "check_history", 409)
+    if changes is None:
+        raise postgres_execution.unresolved()
+    if changes == -1:
+        message = "PostgreSQL did not commit this change. Prepare a new preview before trying again."
+        repository.fail_command(command["command_id"], message, recovery=True)
+        raise ValueError(message)
+    try:
+        if command["status"] == "pending":
+            command = repository.claim_command(command["session_id"], command["command_id"], token)
+        preview_guard.invalidate_following(repository, command["request_id"], command["command_id"])
+        response = _display(command)
+        response.update(status="executed", requires_confirmation=False, schema_changed=command["kind"] == "DDL",
+                        result_type="message", changes=changes, recovered=True,
+                        message=f"PostgreSQL committed this change. {changes} row(s) affected.")
+        repository.finish_command(command["command_id"], response, "message")
+    except Exception:
+        # Another session check may have recorded the same receipt first.
+        current = repository.get_command(command["command_id"], command["session_id"])
+        if current["status"] == "executed" and current["result"]:
+            return current["result"]["payload"]
+        raise postgres_execution.unresolved() from None
+    return response
+
+
+def _run_authorized_command(session_id, command_id, token=None, summary=None, visualization=None, chart=None,
+                            reconcile_only=False):
     repository = get_repository()
     command = repository.get_command(command_id, session_id)
+    if command.get("undo_of") and not reconcile_only:
+        return _confirm_sqlite_undo(repository, command, token)
+    connector = _connector.get() if command["requires_confirmation"] else None
+    execution = None
+    if connector:
+        repository._verify_token(command, token)
+        execution = postgres_execution.Execution(repository, _session.get(), command, connector.config)
+        if reconcile_only or command["status"] in {"running", "executed"}:
+            return _reconcile_postgres(repository, command, token, connector, execution)
+    elif reconcile_only:
+        raise RepositoryError("This command does not have a PostgreSQL execution status to check.")
     chart = chart if chart is not None else command.get("chart")
     earlier = [item for item in repository.get_request(command["request_id"])["commands"] if item["command_id"] < command_id]
     if any(item["status"] != "executed" for item in earlier):
         raise ValueError("Run the earlier commands in this request first. A declined or failed step prevents later execution.")
+    if execution is not None:
+        if command["status"] != "pending":
+            raise RepositoryError("This command has already been handled.")
+        try:
+            reserved = execution.reserve()
+        except Exception:
+            raise ConnectionFailure("Could not save the PostgreSQL execution intent. No change was dispatched by this request.",
+                                    "postgres_intent_unavailable", "check_history") from None
+        if not reserved:
+            return _reconcile_postgres(repository, command, token, connector, execution)
     command = repository.claim_command(session_id, command_id, token)
     response = _display(command, visualization)
     if summary:
         response["answer"] = summary
     try:
         expected = (preview_guard.load(repository, command_id) or {}) if response["operation"] == "write" else None
-        result = execute_sql(command["sql"], response["operation"], expected_guard=expected)
+        options = {"execution": execution} if execution is not None else {}
+        if execution is None and expected is not None and sqlite_undo.enabled():
+            options["snapshot_command_id"] = command_id
+        result = execute_sql(command["sql"], response["operation"], expected_guard=expected, **options)
+        if execution is not None:
+            execution.record(result["changes"])
         after = result.pop("_guard_after", None)
         preview_guard.advance(repository, command["request_id"], command_id, after)
         response.update(result)
@@ -708,7 +801,16 @@ def _run_authorized_command(session_id, command_id, token=None, summary=None, vi
             response["message"] = f"{verb} table {table}."
         repository.finish_command(command_id, response, result_type)
         return response
+    except preview_guard.StalePreview as exc:
+        if execution is not None:
+            execution.record(-1)
+        repository.fail_command(command_id, str(exc), stale_reason=exc.reason)
+        raise
     except Exception as exc:
+        if execution is not None:
+            if execution.commit_started:
+                raise postgres_execution.unresolved() from None
+            execution.record(-1)
         repository.fail_command(command_id, str(exc))
         raise
 
@@ -944,12 +1046,95 @@ def confirm_command(session_id, command_id, confirmation_token):
     with session_scope(session_id), _lock(_path()):
         # Recheck after the lock, so an ended session cannot execute a pending write.
         get_repository().get_session(session_id, active_only=True)
-        return _run_command(session_id, int(command_id), confirmation_token)
+        try:
+            return _run_command(session_id, int(command_id), confirmation_token)
+        except ConnectionFailure as error:
+            if error.code == "postgres_recovery_required":
+                from .observability import recovery_failure
+                repository = get_repository()
+                recovery_failure(repository, repository.get_command(int(command_id), session_id))
+            raise
+
+
+def _undo_access(repository, session):
+    access = session_access(repository, session, "write")
+    if session.get("connection_id") or not sqlite_undo.permitted(access, _path(), (DATABASE_DIRECTORY, UPLOAD_DIRECTORY)):
+        raise PermissionError("SQLite undo is available to workspace owners on opted-in local managed databases.")
+    return access
+
+
+def prepare_undo(session_id, command_id):
+    with session_scope(session_id), _lock(_path()), AUTHORIZATION_LOCK:
+        repository = get_repository()
+        access = _undo_access(repository, _session.get())
+        with db(readonly=True) as database:
+            database.execute("BEGIN")
+            command = sqlite_undo.prepare(repository, database, session_id, access["workspace_id"], int(command_id))
+        return {**_display(command), "undo_of": command["undo_of"],
+                "preview": {"table": command["targets"][0]["table_name"], "affected_rows": 1}}
+
+
+def _confirm_sqlite_undo(repository, command, token):
+    access = _undo_access(repository, _session.get())
+    repository._verify_token(command, token)
+    if command["status"] == "executed" and command["result"]:
+        return command["result"]["payload"]
+    command_id = command["command_id"]
+    if command["status"] == "running":
+        raise ConnectionFailure("The undo outcome could not be confirmed. Check the database before making further changes.",
+                                "sqlite_undo_unresolved", "check_history", 409)
+    command = repository.claim_command(command["session_id"], command_id, token)
+    mutation_done = False
+    try:
+        with db() as database:
+            sqlite_undo.apply(repository, database, command, access["workspace_id"])
+            mutation_done = True
+    except preview_guard.StalePreview as error:
+        repository.fail_command(command_id, str(error), stale_reason=error.reason)
+        raise
+    except (ValueError, sqlite3.Error) as error:
+        if mutation_done:
+            raise ConnectionFailure("The undo may have committed. Check the database before making further changes.",
+                                    "sqlite_undo_unresolved", "check_history", 409) from None
+        repository.fail_command(command_id, "The undo could not be applied.")
+        raise error
+    response = {**_display(command), "status": "executed", "requires_confirmation": False,
+                "undo_of": command["undo_of"], "changes": 1, "message": "Restored the previous value.",
+                "result_type": "message"}
+    try:
+        repository.finish_command(command_id, response, "message")
+    except Exception:
+        raise ConnectionFailure("The undo may have committed. Check the database before making further changes.",
+                                "sqlite_undo_unresolved", "check_history", 409) from None
+    return response
+
+
+def reconcile_command(session_id, command_id, confirmation_token):
+    with session_scope(session_id), _lock(_path()), AUTHORIZATION_LOCK:
+        get_repository().get_session(session_id, active_only=True)
+        command = get_repository().get_command(int(command_id), session_id)
+        _authorize_sql(command["sql"])
+        try:
+            return _run_authorized_command(session_id, int(command_id), confirmation_token, reconcile_only=True)
+        except ConnectionFailure as error:
+            if error.code == "postgres_recovery_required":
+                from .observability import recovery_failure
+                recovery_failure(get_repository(), command)
+            raise
 
 
 def decline_command(session_id, command_id, confirmation_token):
-    with session_scope(session_id), _lock(_path()):
+    with session_scope(session_id), _lock(_path()), AUTHORIZATION_LOCK:
         repository = get_repository()
+        connector = _connector.get()
+        if connector:
+            command = repository.get_command(int(command_id), session_id)
+            if command["status"] == "pending" and command["requires_confirmation"]:
+                repository._verify_token(command, confirmation_token)
+                execution = postgres_execution.Execution(repository, _session.get(), command, connector.config)
+                reserved, _ = execution.outcome()
+                if reserved:
+                    raise postgres_execution.unresolved()
         command = repository.decline_command(session_id, int(command_id), confirmation_token)
         declined = [command["command_id"]]
         for following in repository.get_request(command["request_id"])["commands"]:

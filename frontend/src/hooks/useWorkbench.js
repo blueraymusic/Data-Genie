@@ -427,7 +427,7 @@ export function useWorkbench(user) {
     [pending, refresh, session],
   );
   const decide = useCallback(
-    async (command, decline = false) => {
+    async (command, decline = false, reconcile = false) => {
       const id = active.current,
         revision = version.current;
       if (!id || commandLocks.current.has(command.command_id)) return;
@@ -440,7 +440,8 @@ export function useWorkbench(user) {
       setWorkingCommands(new Set(commandLocks.current));
       setMessage('');
       try {
-        const data = await api('/api/commands/' + (decline ? 'decline' : 'confirm'), {
+        const action = reconcile ? 'reconcile' : decline ? 'decline' : 'confirm';
+        const data = await api('/api/commands/' + action, {
           method: 'POST',
           sessionId: id,
           body: { command_id: command.command_id, confirmation_token: command.confirmation_token },

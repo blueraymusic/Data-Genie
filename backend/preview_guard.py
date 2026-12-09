@@ -20,7 +20,9 @@ STALE_MESSAGE = "The database changed since this preview. Prepare the request ag
 
 
 class StalePreview(ValueError):
-    pass
+    def __init__(self, message, *, reason="preview_changed"):
+        super().__init__(message)
+        self.reason = reason
 
 
 class PreviewLimit(ValueError):
@@ -126,7 +128,8 @@ def postgres_snapshot(connection, namespace, targets):
 
 def verify(expected, actual, targets):
     if not expected:
-        raise StalePreview("This change has no saved confirmation preview. Prepare the request again before confirming.")
+        raise StalePreview("This change has no saved confirmation preview. Prepare the request again before confirming.",
+                           reason="preview_missing")
     if (expected.get("dialect") != actual.get("dialect") or expected.get("tables") != actual.get("tables")
             or not set(names(targets)).issubset(expected.get("tables", {}))):
         raise StalePreview(STALE_MESSAGE)
@@ -150,6 +153,14 @@ def load(repository, command_id):
         _ensure(connection)
         row = connection.execute("SELECT guard_json FROM command_preview_guards WHERE command_id=?", (command_id,)).fetchone()
         return json.loads(row[0]) if row else None
+
+
+def invalidate_following(repository, request_id, command_id):
+    with repository._connection(write=True) as connection:
+        _ensure(connection)
+        connection.execute("""DELETE FROM command_preview_guards WHERE command_id IN (
+            SELECT command_id FROM sql_commands WHERE request_id=? AND command_id>? AND status='pending'
+        )""", (request_id, command_id))
 
 
 def advance(repository, request_id, command_id, after):

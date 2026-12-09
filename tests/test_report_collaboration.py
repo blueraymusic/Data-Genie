@@ -3,6 +3,7 @@ import random
 import unittest
 
 from backend import report_collaboration as collaboration, workbench
+from backend.repository import Repository
 from tests.test_http import HttpHarness
 from tests import test_reports as fixture
 
@@ -63,6 +64,108 @@ class ReportCollaborationHttpTests(HttpHarness, unittest.TestCase):
         return self.request('POST', path, {'client_id': client, 'operation_id': operation_id,
             'field': field, 'base_revision': base, 'operation': operation})
 
+    def test_version_restore_blocks_editors_and_never_replays_a_prior_restore(self):
+        report, live_path = self.live_draft()
+        path = self.route('reports') + '/' + report['report_id'] + '/versions'
+        self.as_user('owner')
+        self.assertEqual(self.request('POST', self.route('reports'), {**report, 'body': 'Reviewed second version.'})[0], 200)
+        status, comparison = self.request('GET', path + '/1')
+        self.assertEqual(status, 200, comparison)
+        self.assertEqual(comparison['version']['body'], 'ab😀cd')
+        payload = {'current_version': comparison['current']['version'], 'live_revision': comparison['live_revision']}
+        restore = path + '/1/restore'
+        self.assertEqual(self.request('POST', restore, payload)[0], 409)
+        with workbench.get_repository()._connection(write=True) as connection:
+            connection.execute("UPDATE report_live_editors SET last_seen=0 WHERE report_id=?", (report['report_id'],))
+        self.assertEqual(self.request('POST', restore, payload), (200, {'restored': True, 'version': 3}))
+        self.assertEqual(self.request('POST', restore, payload)[0], 400)
+        status, versions = self.request('GET', path)
+        self.assertEqual(status, 200, versions)
+        self.assertEqual([item['version'] for item in versions['versions']], [3, 2, 1])
+        self.assertEqual(versions['versions'][0]['restored_from'], 1)
+        self.as_user('member')
+        response = self.request('GET', live_path + '?after=1&client_id=member-tab')[1]
+        self.assertTrue(response['restored'])
+        self.assertEqual(response['document']['body'], 'ab😀cd')
+        status, conflict = self.edit(live_path, 'late-edit', [24, ' Local text'], base=1)
+        self.assertEqual(status, 400, conflict)
+        self.assertIn('Your local writing is kept', conflict['error'])
+        self.as_user('outsider')
+        self.assertEqual(self.request('GET', path)[0], 403)
+
+    def test_checkpoint_history_skips_saves_with_identical_content(self):
+        report = self.create_report(body='Initial text')
+        path = self.route('reports') + '/' + report['report_id'] + '/versions'
+        self.assertEqual(self.request('POST', self.route('reports'), report)[0], 200)
+        edited = {**report, 'version': 2, 'body': 'New text'}
+        self.assertEqual(self.request('POST', self.route('reports'), edited)[0], 200)
+        status, history = self.request('GET', path)
+        self.assertEqual(status, 200, history)
+        self.assertEqual([item['version'] for item in history['versions']], [3, 1])
+
+    def test_restoring_an_old_checkpoint_preserves_all_reviewed_versions(self):
+        report = self.create_report(body='First checkpoint')
+        base = self.route('reports') + '/' + report['report_id']
+        for version in range(1, 23):
+            status, result = self.request('POST', self.route('reports'), {
+                **report, 'version': version, 'body': f'Reviewed version {version + 1}',
+            })
+            self.assertEqual(status, 200, result)
+        status, restored = self.request('POST', base + '/versions/1/restore', {
+            'current_version': 23, 'live_revision': None,
+        })
+        self.assertEqual((status, restored), (200, {'restored': True, 'version': 24}))
+        status, history = self.request('GET', base + '/versions')
+        self.assertEqual(status, 200, history)
+        self.assertEqual([item['version'] for item in history['versions']], list(range(24, 0, -1)))
+        self.assertEqual(history['versions'][0]['restored_from'], 1)
+        comparison = self.request('GET', base + '/versions/23')[1]
+        self.assertEqual(comparison['version']['body'], 'Reviewed version 23')
+        self.assertEqual(comparison['current']['body'], 'First checkpoint')
+
+    def test_version_restore_preserves_shared_draft_after_editors_disconnect(self):
+        report, live_path = self.live_draft()
+        self.as_user('owner')
+        reviewed = {**report, 'body': 'Second reviewed version.'}
+        self.assertEqual(self.request('POST', self.route('reports'), reviewed)[0], 200)
+        self.as_user('member')
+        status, edited = self.edit(live_path, 'unsaved-note', [24, ' Working note.'], base=1)
+        self.assertEqual(status, 200, edited)
+        with workbench.get_repository()._connection(write=True) as connection:
+            connection.execute('UPDATE report_live_editors SET last_seen=0 WHERE report_id=?', (report['report_id'],))
+        self.as_user('owner')
+        path = live_path.removesuffix('/live') + '/versions/1'
+        comparison = self.request('GET', path)[1]
+        status, blocked = self.request('POST', path + '/restore', {
+            'current_version': comparison['current']['version'], 'live_revision': comparison['live_revision'],
+        })
+        self.assertEqual(status, 409, blocked)
+        draft = self.request('GET', live_path + '?after=0&client_id=owner-tab')[1]['document']
+        self.assertEqual(draft['body'], 'Second reviewed version. Working note.')
+
+    def test_observability_is_owner_scoped_and_rejection_events_are_deduplicated(self):
+        self.as_user('owner')
+        status, empty = self.request('GET', self.route('observability'))
+        self.assertEqual(status, 200, empty)
+        self.assertEqual(empty['events'], [])
+        report, live_path = self.live_draft()
+        route = self.route('observability')
+        self.assertEqual(self.request('GET', route)[0], 403)
+        self.as_user('owner')
+        self.assertEqual(self.edit(live_path, 'owner-edit', [5, ' private report text'], client='owner-tab')[0], 200)
+        self.as_user('member')
+        for _ in range(2):
+            self.assertEqual(self.request('POST', live_path.removesuffix('/live') + '/delete',
+                                          {'version': report['version']})[0], 409)
+        self.as_user('owner')
+        _, feed = self.request('GET', route)
+        self.assertEqual({event['event'] for event in feed['events']}, {'Report created', 'Concurrent report editing'})
+        self.assertEqual(len(feed['events']), 2)
+        self.assertNotIn('private report text', str(feed))
+        self.assertEqual(feed['active']['editors'], 2)
+        self.as_user('outsider')
+        self.assertEqual(self.request('GET', route)[0], 403)
+
     def test_concurrent_typing_merges_idempotently_and_remains_a_working_draft(self):
         report, path = self.live_draft()
         self.assertEqual(self.edit(path, 'member-op', [1, 'M', 4])[0], 200)
@@ -97,6 +200,72 @@ class ReportCollaborationHttpTests(HttpHarness, unittest.TestCase):
         self.as_user('member')
         self.forbidden('GET', path + '?after=1&client_id=member-tab')
         self.assertEqual(self.edit(path, 'late-op', [6, '!'], 1)[0], 403)
+
+    def test_creator_cannot_delete_an_active_draft_and_can_restore_it_after_editors_leave(self):
+        report, path = self.live_draft()
+        self.as_user('owner')
+        status, edited = self.edit(path, 'owner-unsaved', [5, ' unsaved'], client='owner-tab')
+        self.assertEqual(status, 200, edited)
+        self.assertEqual(edited['document']['body'], 'ab😀cd unsaved')
+
+        self.as_user('member')
+        status, live = self.request('GET', path + '?after=0&client_id=member-tab')
+        self.assertEqual(status, 200, live)
+        self.assertIn('owner-tab', [editor['client_id'] for editor in live['collaborators']])
+        saved = self.request('GET', self.route('reports'))[1]['reports'][0]
+        self.assertEqual((saved['version'], saved['body']), (report['version'], report['body']))
+        delete_path = self.route('reports') + '/' + report['report_id'] + '/delete'
+        status, result = self.request('POST', delete_path, {'version': saved['version']})
+        self.assertEqual(status, 409, result)
+        self.assertEqual(result['code'], 'report_editors_active')
+
+        self.as_user('owner')
+        _, current = self.request('GET', path + '?after=1&client_id=owner-tab')
+        self.assertEqual(current['lifecycle_notice'], 'delete')
+        self.assertEqual(current['document']['body'], 'ab😀cd unsaved')
+        with workbench.get_repository()._connection(write=True) as connection:
+            connection.execute("UPDATE report_live_editors SET last_seen=0 WHERE report_id=?", (report['report_id'],))
+
+        self.as_user('member')
+        status, result = self.request('POST', delete_path, {'version': saved['version']})
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result['deleted'])
+        self.forbidden('GET', path + '?after=1&client_id=member-tab')
+        _, listing = self.request('GET', self.route('reports'))
+        self.assertEqual(listing['reports'], [])
+        [deleted] = listing['deleted_reports']
+        restore_path = self.route('reports') + '/' + report['report_id'] + '/restore'
+        self.as_user('owner')
+        self.assertEqual(self.request('GET', self.route('reports'))[1]['deleted_reports'], [])
+        self.assertEqual(self.request('POST', restore_path, {'version': deleted['version']})[0], 403)
+        self.as_user('member')
+        self.assertEqual(self.request('POST', restore_path, {'version': deleted['version']})[0], 200)
+        recovered = self.request('GET', path + '?after=0&client_id=member-tab')[1]['document']
+        self.assertEqual(recovered['body'], 'ab😀cd unsaved')
+        self.assertEqual(recovered['base_version'], deleted['version'] + 1)
+
+    def test_migration_preserves_existing_reviewed_and_working_reports(self):
+        report, path = self.live_draft()
+        status, result = self.edit(path, 'legacy-edit', [5, ' unsaved'])
+        self.assertEqual(status, 200, result)
+        repository = workbench.get_repository()
+        with repository._connection(write=True) as connection:
+            for column in ('deleted_at', 'deleted_by'):
+                connection.execute(f'ALTER TABLE workspace_reports DROP COLUMN {column}')
+            for column in ('lifecycle_notice', 'notice_at'):
+                connection.execute(f'ALTER TABLE report_collaboration DROP COLUMN {column}')
+            connection.execute('DROP TABLE stale_preview_events')
+            connection.execute('DROP TABLE postgres_execution_intents')
+        with Repository(repository.path)._connection() as connection:
+            saved = connection.execute('SELECT body,deleted_at FROM workspace_reports WHERE report_id=?',
+                                       (report['report_id'],)).fetchone()
+            live = connection.execute('SELECT body,lifecycle_notice FROM report_collaboration WHERE report_id=?',
+                                      (report['report_id'],)).fetchone()
+            self.assertEqual(tuple(saved), ('ab😀cd', None))
+            self.assertEqual(tuple(live), ('ab😀cd unsaved', None))
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM stale_preview_events').fetchone()[0], 0)
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM postgres_execution_intents').fetchone()[0], 0)
+        self.assertEqual(self.request('GET', path + '?after=0&client_id=member-tab')[0], 200)
 
     def test_viewers_outsiders_and_removed_members_cannot_read_or_modify_live_drafts(self):
         report, path = self.live_draft()
@@ -155,8 +324,16 @@ class ReportCollaborationHttpTests(HttpHarness, unittest.TestCase):
         self.edit(path, 'working-op', [5, ' draft'])
         self.as_user('owner')
         personal = next(row for row in self.request('GET', '/api/workspaces')[1]['workspaces'] if row['personal'])
-        status, result = self.request('POST', self.route('reports') + '/' + report['report_id'] + '/move',
-            {'workspace_id': personal['workspace_id'], 'version': report['version']})
+        move_path = self.route('reports') + '/' + report['report_id'] + '/move'
+        payload = {'workspace_id': personal['workspace_id'], 'version': report['version']}
+        status, result = self.request('POST', move_path, payload)
+        self.assertEqual(status, 409, result)
+        self.as_user('member')
+        self.assertEqual(self.request('GET', path + '?after=1&client_id=member-tab')[1]['lifecycle_notice'], 'move')
+        with workbench.get_repository()._connection(write=True) as connection:
+            connection.execute("UPDATE report_live_editors SET last_seen=0 WHERE report_id=?", (report['report_id'],))
+        self.as_user('owner')
+        status, result = self.request('POST', move_path, payload)
         self.assertEqual(status, 200, result)
         destination = '/api/workspaces/' + personal['workspace_id'] + '/reports'
         live = self.request('GET', destination + '/' + report['report_id'] + '/live?after=0&client_id=owner')[1]['document']

@@ -651,8 +651,13 @@ class Handler(BaseHTTPRequestHandler):
                 if "confirmed" in payload:
                     raise ValueError("Confirm a stored command with its session token instead of submitting confirmed SQL.")
                 return self.json(workbench.submit_request(session_id, payload.get("sql", ""), raw_sql=True))
-            if parsed.path in {"/api/commands/confirm", "/api/commands/decline"}:
-                action = workbench.confirm_command if parsed.path.endswith("/confirm") else workbench.decline_command
+            if parsed.path == "/api/commands/prepare-undo":
+                return self.json(workbench.prepare_undo(session_id, int(payload.get("command_id", 0))))
+            actions = {"/api/commands/confirm": workbench.confirm_command,
+                       "/api/commands/decline": workbench.decline_command,
+                       "/api/commands/reconcile": workbench.reconcile_command}
+            if parsed.path in actions:
+                action = actions[parsed.path]
                 return self.json(action(session_id, int(payload.get("command_id", 0)), payload.get("confirmation_token")))
             return self.json({"error": "Not found."}, 404)
         except authentication.LoginRequired as exc:

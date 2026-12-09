@@ -176,6 +176,44 @@ it('opens a full-screen dialog and protects unsaved writing on close and Escape'
   expect(fetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
 });
 
+it('compares saved versions in the report overlay and restores only after confirmation', async () => {
+  const path = '/api/workspaces/team/reports/r1/versions';
+  const earlier = { title: 'Weekly review', body: 'Earlier findings', version: 1, charts: [] };
+  let report = {
+    ...earlier,
+    report_id: 'r1',
+    body: 'Current findings',
+    version: 2,
+    updated_at: 1,
+    can_edit: true,
+  };
+  fetch.mockImplementation((url) => {
+    if (url === path)
+      return response({ current_version: 2, versions: [{ ...earlier, saved_at: 1 }] });
+    if (url === path + '/1')
+      return response({ current: report, version: earlier, live_revision: 7 });
+    if (url === path + '/1/restore') {
+      report = { ...report, body: earlier.body, version: 3 };
+      return response({ version: 3 });
+    }
+    return response({ reports: [report] });
+  });
+  const user = userEvent.setup();
+  render(<WorkspaceReports workspace={workspace} />);
+  await user.click(await screen.findByRole('button', { name: /Weekly review/ }));
+  const reader = within(screen.getByRole('dialog'));
+  await user.click(reader.getByRole('button', { name: 'Version history' }));
+  await user.selectOptions(await reader.findByLabelText('Saved version'), '1');
+  expect(await reader.findByText('Earlier findings')).toBeTruthy();
+  expect(reader.getByText('Current findings')).toBeTruthy();
+  await user.click(reader.getByRole('button', { name: 'Restore as a new version' }));
+  expect(fetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+  await user.click(reader.getByRole('button', { name: 'Confirm restore' }));
+  const [, options] = fetch.mock.calls.find(([url]) => url === path + '/1/restore');
+  expect(JSON.parse(options.body)).toEqual({ current_version: 2, live_revision: 7 });
+  await screen.findByText(/restored as version 3/i);
+});
+
 it('keeps the editor open during a save and preserves text when the save fails', async () => {
   const user = userEvent.setup();
   let finish;
@@ -225,7 +263,7 @@ it('previews the current writing without saving or losing the draft', async () =
   expect(fetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
 });
 
-it('requires explicit confirmation before an author deletes a saved report', async () => {
+it('requires confirmation to delete a saved report and lets its author restore it', async () => {
   const report = {
     report_id: 'own-report',
     title: 'My findings',
@@ -245,15 +283,34 @@ it('requires explicit confirmation before an author deletes a saved report', asy
   expect(screen.getByRole('alert', { name: 'Delete this report?' })).toBeTruthy();
   expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Keep report' }));
   expect(fetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
-  fetch.mockImplementation((path, options) =>
-    response(options?.method === 'POST' ? { deleted: true } : { reports: [] }),
-  );
-  await user.click(screen.getByRole('button', { name: 'Delete permanently' }));
+  let deleted = false;
+  fetch.mockImplementation((path, options) => {
+    if (options?.method === 'POST') {
+      deleted = path.endsWith('/delete');
+      return response(deleted ? { deleted: true } : { restored: true });
+    }
+    return response(
+      deleted
+        ? { reports: [], deleted_reports: [{ ...report, version: 4 }] }
+        : { reports: [report] },
+    );
+  });
+  await user.click(screen.getByRole('button', { name: 'Move to Deleted reports' }));
   await screen.findByText('Report deleted.');
   expect(screen.queryByRole('dialog')).toBeNull();
   const post = fetch.mock.calls.find(([, options]) => options?.method === 'POST');
   expect(post[0]).toBe('/api/workspaces/team/reports/own-report/delete');
   expect(JSON.parse(post[1].body)).toEqual({ version: 3 });
+  await user.click(await screen.findByText('Deleted reports'));
+  await user.click(screen.getByRole('button', { name: 'Restore' }));
+  await screen.findByText('Report restored.');
+  expect(
+    fetch.mock.calls.some(
+      ([path, options]) =>
+        path.endsWith('/own-report/restore') && JSON.parse(options.body).version === 4,
+    ),
+  ).toBe(true);
+  expect(await screen.findByRole('button', { name: 'Open report: My findings' })).toBeTruthy();
 });
 
 it('downloads a shared report PDF for a viewer without granting editing or deletion', async () => {
@@ -461,6 +518,7 @@ it('opens a live working draft and flushes typing before saving the reviewed rep
         document: { ...document },
         operations: operations.filter((edit) => edit.revision > after),
         collaborators: [{ first_name: 'Partner', last_name: 'Writer' }],
+        lifecycle_notice: 'move',
       });
     }
     if (options?.method === 'POST') {
@@ -477,6 +535,7 @@ it('opens a live working draft and flushes typing before saving the reviewed rep
   await user.click(screen.getByRole('button', { name: 'Edit report' }));
   await screen.findByText('Live draft · All typing synced');
   expect(screen.getByText('Editing with Partner Writer')).toBeTruthy();
+  expect(screen.getByText(/Someone tried to move this report/)).toBeTruthy();
   await user.type(screen.getByLabelText('Report', { exact: true }), ' Live note.');
   await user.click(screen.getByRole('button', { name: 'Save report' }));
   await screen.findByText('Draft saved. Only you and the owner can see it.');
@@ -488,4 +547,55 @@ it('opens a live working draft and flushes typing before saving the reviewed rep
   });
   expect(posts.slice(0, -1).every(([path]) => path.endsWith('/live'))).toBe(true);
   expect(document.body).toBe(report.body);
+});
+
+it('keeps pending local text when a reconnect finds a restored version', async () => {
+  const report = {
+    report_id: 'pending-edit',
+    title: 'Field notes',
+    body: 'Second version.',
+    published: false,
+    version: 2,
+    can_edit: true,
+    live_editing: true,
+    updated_at: 1,
+  };
+  let restored = false;
+  fetch.mockImplementation((path, options) => {
+    if (!path.includes('/live')) return response({ reports: [report] });
+    if (options?.method === 'POST')
+      return Promise.resolve({
+        ok: false,
+        status: 503,
+        json: async () => ({ error: 'Connection interrupted.' }),
+      });
+    return response({
+      document: {
+        title: report.title,
+        body: restored ? 'First version.' : report.body,
+        base_version: restored ? 3 : 2,
+        revision: restored ? 2 : 1,
+        published: false,
+      },
+      reset: restored,
+      restored,
+      operations: [],
+    });
+  });
+  const user = userEvent.setup();
+  render(<WorkspaceReports workspace={workspace} />);
+  await user.click(await screen.findByRole('button', { name: 'Open report: Field notes' }));
+  await user.click(screen.getByRole('button', { name: 'Edit report' }));
+  await screen.findByText('Live draft · All typing synced');
+  const editor = screen.getByLabelText('Report', { exact: true });
+  await user.type(editor, ' Unsynced note.');
+  restored = true;
+  fireEvent(window, new Event('focus'));
+  await screen.findByText(/A report version was restored. Your local writing is kept/);
+  expect(editor.value).toBe('Second version. Unsynced note.');
+  expect(
+    fetch.mock.calls.some(
+      ([path, options]) => path.endsWith('/reports') && options?.method === 'POST',
+    ),
+  ).toBe(false);
 });

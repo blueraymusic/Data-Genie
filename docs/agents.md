@@ -74,6 +74,8 @@ The local stdio bridge uses manually created agent keys and calls the HTTP API. 
 
 `prepare_change` validates your normal edit permissions and saves a preview in a separate session. It returns a **review URL**, not an approval secret. Open that link while signed in, select **Review in workspace**, and review the SQL and affected data before confirming. If your current session has a pending change, resolve it before switching. Normal stale-preview checks protect against data changed since preparation.
 
+If the site rejects a stale preview, prepare the change again and review the new preview before confirming. A PostgreSQL commit can succeed before History is saved. If confirmation reports an unknown outcome, use **Check execution status** in the signed-in website and verify the target database before preparing another change. See [concurrency and recovery](concurrency-recovery.md#postgresql-commit-and-history).
+
 Reports remain private drafts. Owners review and share them in the site. Updating a draft requires its current `version`; re-read it after a conflict. AI generation uses only the source notes you supply, sends them to the configured AI provider, and uses the account's existing allowance of 10 drafts per hour. Database rows are not sent to AI automatically.
 
 ## Use the HTTP API directly

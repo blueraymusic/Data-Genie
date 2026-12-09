@@ -4,7 +4,29 @@ import time
 import uuid
 
 from .workspaces import WorkspaceStore, _serialized
-from . import gemini_provider, settings
+from . import gemini_provider, settings, observability
+
+
+REPORT_PRESENCE_SECONDS = 15
+
+
+def report_event(connection, row, key, event, outcome='Completed'):
+    observability.record(connection, row['workspace_id'], f'report:{row["report_id"]}:{key}', 'Reports',
+                         event, 'Report ' + row['report_id'][:8], outcome)
+
+
+def checkpoint(connection, row, author_id=None, restored_from=None):
+    connection.execute('''INSERT INTO report_versions
+        (report_id,version,title,body,charts_json,author_id,saved_at,restored_from)
+        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(report_id,version) DO NOTHING''',
+        (row['report_id'], row['version'], row['title'], row['body'], row['charts_json'],
+         author_id, row['updated_at'], restored_from))
+
+
+def seed_version_history(connection, row):
+    if not connection.execute('SELECT 1 FROM report_versions WHERE report_id=? LIMIT 1',
+                              (row['report_id'],)).fetchone():
+        checkpoint(connection, row)
 
 
 def _chart_text(value, limit, description):
@@ -54,7 +76,7 @@ class ReportStore(WorkspaceStore):
     @staticmethod
     def _permissions(workspace, row, account_id):
         archived = bool(workspace['archived_at'] or row['author_deleted'])
-        snapshot = dict(row)
+        snapshot = {key: row[key] for key in row.keys() if key not in ('deleted_at', 'deleted_by')}
         snapshot['charts'] = json.loads(snapshot.pop('charts_json'))
         return {**snapshot, 'published': bool(row['published']), 'archived': archived,
                 'can_share': not archived and workspace['role'] == 'owner',
@@ -64,13 +86,14 @@ class ReportStore(WorkspaceStore):
                 'can_delete': archived or (workspace['role'] != 'viewer' and row['author_id'] == account_id)}
 
     @staticmethod
-    def _visible_report(connection, workspace, account_id, report_id):
+    def _visible_report(connection, workspace, account_id, report_id, *, deleted=False):
         if not isinstance(report_id, str) or not report_id or len(report_id) > 100:
             raise PermissionError('This report is not available for your account.')
         row = connection.execute('''SELECT r.*,a.first_name,a.last_name,(a.password_hash='!deleted') AS author_deleted FROM workspace_reports r
             JOIN accounts a ON a.account_id=r.author_id WHERE r.workspace_id=? AND r.report_id=?
+            AND (r.deleted_at IS NOT NULL)=?
             AND (?='owner' OR r.published=1 OR (?='member' AND r.author_id=?))''',
-            (workspace['workspace_id'], report_id, workspace['role'], workspace['role'], account_id)).fetchone()
+            (workspace['workspace_id'], report_id, deleted, workspace['role'], workspace['role'], account_id)).fetchone()
         if row is None:
             raise PermissionError('This report is not available for your account.')
         return row
@@ -80,10 +103,36 @@ class ReportStore(WorkspaceStore):
         with self.repository._connection() as connection:
             workspace = self._membership(connection, account_id, workspace_id)
             rows = connection.execute('''SELECT r.*,a.first_name,a.last_name,(a.password_hash='!deleted') AS author_deleted FROM workspace_reports r
-                JOIN accounts a ON a.account_id=r.author_id WHERE r.workspace_id=?
+                JOIN accounts a ON a.account_id=r.author_id WHERE r.workspace_id=? AND r.deleted_at IS NULL
                 AND (?='owner' OR r.published=1 OR (?='member' AND r.author_id=?)) ORDER BY r.updated_at DESC,r.report_id''',
                 (workspace_id, workspace['role'], workspace['role'], account_id)).fetchall()
-            return {'reports': [self._permissions(workspace, row, account_id) for row in rows]}
+            deleted = connection.execute('''SELECT r.report_id,r.title,r.version,r.deleted_at FROM workspace_reports r
+                JOIN accounts a ON a.account_id=r.author_id WHERE r.workspace_id=?
+                    AND r.deleted_by=? AND r.deleted_at IS NOT NULL
+                    AND (?='owner' OR r.published=1 OR (?='member' AND r.author_id=?))
+                    AND (? IS NOT NULL OR a.password_hash='!deleted' OR (?!='viewer' AND r.author_id=?))
+                ORDER BY r.deleted_at DESC,r.report_id''', (workspace_id, account_id, workspace['role'],
+                    workspace['role'], account_id, workspace['archived_at'], workspace['role'], account_id)).fetchall()
+            return {'reports': [self._permissions(workspace, row, account_id) for row in rows],
+                    'deleted_reports': [dict(row) for row in deleted]}
+
+    @staticmethod
+    def _blocked_by_other_editors(connection, row, account_id, action):
+        now = int(time.time())
+        active = connection.execute('''SELECT 1 FROM report_live_editors e
+            JOIN workspace_members m ON m.account_id=e.account_id AND m.workspace_id=?
+            JOIN accounts a ON a.account_id=e.account_id
+            WHERE e.report_id=? AND e.account_id!=? AND e.last_seen>=? AND a.password_hash!='!deleted'
+                AND (m.role='owner' OR (m.role='member' AND e.account_id=? AND ?=0))
+            LIMIT 1''', (row['workspace_id'], row['report_id'], account_id, now - REPORT_PRESENCE_SECONDS,
+                         row['author_id'], row['published'])).fetchone()
+        if not active:
+            return None
+        connection.execute('UPDATE report_collaboration SET lifecycle_notice=?,notice_at=? WHERE report_id=?',
+                           (action, now, row['report_id']))
+        report_event(connection, row, f'conflict:{action}:{row["version"]}', 'Concurrent report editing', 'Conflict')
+        return {'error': f'Another person is editing this report. Ask them to finish before you {action} it.',
+                'code': 'report_editors_active'}
 
     @_serialized
     def get_report(self, account_id, workspace_id, report_id):
@@ -103,9 +152,30 @@ class ReportStore(WorkspaceStore):
                     raise PermissionError('Only the report creator can delete this report.')
             if type(version) is not int or version != row['version']:
                 raise ValueError('This report changed in another session. Reopen it before deleting.')
-            connection.execute('DELETE FROM workspace_reports WHERE report_id=? AND workspace_id=? AND version=?',
-                               (report_id, workspace_id, version))
+            blocked = self._blocked_by_other_editors(connection, row, account_id, 'delete')
+            if blocked:
+                return blocked
+            connection.execute('UPDATE workspace_reports SET deleted_at=?,deleted_by=?,version=version+1 WHERE report_id=?',
+                               (int(time.time()), account_id, report_id))
+            connection.execute('DELETE FROM report_live_editors WHERE report_id=?', (report_id,))
+            report_event(connection, row, f'deleted:{version + 1}', 'Report deleted')
             return {'deleted': True, 'report_id': report_id}
+
+    @_serialized
+    def restore_report(self, account_id, workspace_id, report_id, version):
+        with self.repository._connection(write=True) as connection:
+            workspace = self._membership(connection, account_id, workspace_id)
+            row = self._visible_report(connection, workspace, account_id, report_id, deleted=True)
+            if row['deleted_by'] != account_id or not self._permissions(workspace, row, account_id)['can_delete']:
+                raise PermissionError('This report is not available for you to restore.')
+            if type(version) is not int or version != row['version']:
+                raise ValueError('This report changed in another session. Refresh deleted reports before restoring.')
+            connection.execute('''UPDATE workspace_reports SET deleted_at=NULL,deleted_by=NULL,version=version+1,updated_at=?
+                WHERE report_id=?''', (int(time.time()), report_id))
+            connection.execute('''UPDATE report_collaboration SET base_version=?,lifecycle_notice=NULL,notice_at=NULL
+                WHERE report_id=?''', (version + 1, report_id))
+            report_event(connection, row, f'restored:{version + 1}', 'Report restored')
+            return {'restored': True, 'report_id': report_id}
 
     @_serialized
     def move_report(self, account_id, workspace_id, report_id, destination_id, version):
@@ -124,11 +194,15 @@ class ReportStore(WorkspaceStore):
                 raise PermissionError('Archived reports cannot be moved.')
             if type(version) is not int or version != row['version']:
                 raise ValueError('This report changed in another session. Reopen it before moving.')
+            blocked = self._blocked_by_other_editors(connection, row, account_id, 'move')
+            if blocked:
+                return blocked
             connection.execute('''UPDATE workspace_reports SET workspace_id=?,published=0,
                 updated_at=?,version=version+1 WHERE report_id=? AND workspace_id=? AND version=?''',
                 (destination_id, int(time.time()), report_id, workspace_id, version))
             connection.execute('DELETE FROM report_live_editors WHERE report_id=?', (report_id,))
-            connection.execute('UPDATE report_collaboration SET base_version=? WHERE report_id=?', (row['version'] + 1, report_id))
+            connection.execute('''UPDATE report_collaboration SET base_version=?,lifecycle_notice=NULL,notice_at=NULL
+                WHERE report_id=?''', (row['version'] + 1, report_id))
             return {'moved': True, 'report_id': report_id, 'workspace_id': destination_id,
                     'published': False}
 
@@ -154,10 +228,12 @@ class ReportStore(WorkspaceStore):
             if published and workspace['role'] != 'owner':
                 raise PermissionError('Only the owner can share reports with the workspace.')
             report_id, now = payload.get('report_id'), int(time.time())
+            content_changed = True
             if report_id:
                 if not isinstance(report_id, str) or len(report_id) > 100:
                     raise ValueError('Choose a valid report.')
-                row = connection.execute('SELECT * FROM workspace_reports WHERE report_id=? AND workspace_id=?', (report_id, workspace_id)).fetchone()
+                row = connection.execute('''SELECT * FROM workspace_reports
+                    WHERE report_id=? AND workspace_id=? AND deleted_at IS NULL''', (report_id, workspace_id)).fetchone()
                 if row and connection.execute("SELECT 1 FROM accounts WHERE account_id=? AND password_hash='!deleted'", (row['author_id'],)).fetchone():
                     raise PermissionError('Archived reports are read-only.')
                 if agent_draft and (row is None or row['author_id'] != account_id or row['published']):
@@ -174,6 +250,9 @@ class ReportStore(WorkspaceStore):
                         raise ValueError('The charts changed in another session. Reopen the report before saving chart changes.')
                     charts_json = json.dumps(charts, ensure_ascii=False, separators=(',', ':'))
                 from .report_collaboration import save_snapshot
+                content_changed = charts_changed or title.strip() != row['title'] or body.strip() != row['body']
+                if content_changed:
+                    seed_version_history(connection, row)
                 save_snapshot(connection, row, payload, charts_changed=charts_changed)
                 connection.execute('''UPDATE workspace_reports SET title=?,body=?,charts_json=?,
                     charts_revision=charts_revision+?,published=?,updated_at=?,version=version+1 WHERE report_id=?''',
@@ -185,7 +264,78 @@ class ReportStore(WorkspaceStore):
                     (report_id, workspace_id, account_id, title.strip(), body.strip(),
                      json.dumps(charts or [], ensure_ascii=False, separators=(',', ':')), int(bool(charts)),
                      int(published), now, now))
+            saved = connection.execute('SELECT * FROM workspace_reports WHERE report_id=?', (report_id,)).fetchone()
+            if not payload.get('report_id'):
+                report_event(connection, saved, 'created', 'Report created')
+            if content_changed:
+                checkpoint(connection, saved, account_id)
             return {'report_id': report_id}
+
+    def _version_access(self, connection, account_id, workspace_id, report_id):
+        workspace = self._membership(connection, account_id, workspace_id)
+        row = self._visible_report(connection, workspace, account_id, report_id)
+        if not self._permissions(workspace, row, account_id)['can_edit']:
+            raise PermissionError('Version history is available to report editors.')
+        return row
+
+    @_serialized
+    def report_versions(self, account_id, workspace_id, report_id, version=None):
+        with self.repository._connection() as connection:
+            row = self._version_access(connection, account_id, workspace_id, report_id)
+            fields = ('version', 'title', 'body', 'charts_json')
+            if version is None:
+                versions = [dict(item) for item in connection.execute('''
+                    SELECT v.version,v.saved_at,v.restored_from,a.first_name,a.last_name
+                    FROM report_versions v LEFT JOIN accounts a ON v.author_id=a.account_id
+                    WHERE v.report_id=? ORDER BY v.version DESC''', (report_id,))]
+                if all(item['version'] != row['version'] for item in versions):
+                    versions.insert(0, {'version': row['version'], 'saved_at': row['updated_at'], 'restored_from': None})
+                return {'versions': versions, 'current_version': row['version']}
+            source = row if version == row['version'] else connection.execute('''
+                SELECT * FROM report_versions WHERE report_id=? AND version=?''', (report_id, version)).fetchone()
+            if source is None:
+                raise ValueError('This report version is unavailable.')
+            def content(item):
+                result = {field: item[field] for field in fields}
+                result['charts'] = json.loads(result.pop('charts_json'))
+                return result
+            live = connection.execute('SELECT revision FROM report_collaboration WHERE report_id=?', (report_id,)).fetchone()
+            return {'version': content(source), 'current': content(row), 'live_revision': live[0] if live else None}
+
+    @_serialized
+    def restore_version(self, account_id, workspace_id, report_id, version, payload):
+        from .report_collaboration import save_snapshot
+        with self.repository._connection(write=True) as connection:
+            row = self._version_access(connection, account_id, workspace_id, report_id)
+            if type(payload.get('current_version')) is not int or payload['current_version'] != row['version']:
+                raise ValueError('The reviewed report changed. Open the version comparison again.')
+            source = connection.execute('SELECT * FROM report_versions WHERE report_id=? AND version=?',
+                                        (report_id, version)).fetchone()
+            if source is None or version >= row['version']:
+                raise ValueError('Choose an earlier saved version.')
+            live = connection.execute('SELECT * FROM report_collaboration WHERE report_id=?', (report_id,)).fetchone()
+            revision = live['revision'] if live else None
+            supplied_revision = payload.get('live_revision')
+            if supplied_revision != revision or (revision is not None and type(supplied_revision) is not int):
+                raise ValueError('The working draft changed. Open the version comparison again.')
+            active = connection.execute('SELECT 1 FROM report_live_editors WHERE report_id=? AND last_seen>=?',
+                                        (report_id, int(time.time()) - REPORT_PRESENCE_SECONDS)).fetchone()
+            if active or (live and any(live[key] != row[key] for key in ('title', 'body'))):
+                report_event(connection, row, f'conflict:version-restore:{row["version"]}:{version}',
+                             'Report version restore blocked', 'Conflict')
+                return {'error': 'Finish live editing and save the working draft before restoring a version.'}
+            charts_changed = row['charts_json'] != source['charts_json']
+            save_snapshot(connection, row, {'title': source['title'], 'body': source['body'],
+                                              'published': bool(row['published'])}, charts_changed=charts_changed)
+            connection.execute('''UPDATE workspace_reports SET title=?,body=?,charts_json=?,
+                charts_revision=charts_revision+?,updated_at=?,version=version+1 WHERE report_id=?''',
+                (source['title'], source['body'], source['charts_json'], int(charts_changed), int(time.time()), report_id))
+            if live:
+                connection.execute('UPDATE report_collaboration SET restored_revision=revision WHERE report_id=?', (report_id,))
+            saved = connection.execute('SELECT * FROM workspace_reports WHERE report_id=?', (report_id,)).fetchone()
+            checkpoint(connection, saved, account_id, version)
+            report_event(connection, saved, f'version-restored:{saved["version"]}', 'Report version restored')
+            return {'restored': True, 'version': saved['version']}
 
     def generate(self, account_id, workspace_id, payload):
         # Reserve bounded provider capacity only after checking current membership.

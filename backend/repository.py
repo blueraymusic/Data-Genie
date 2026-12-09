@@ -214,15 +214,44 @@ CREATE TABLE IF NOT EXISTS workspace_reports (
     published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0,1)),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER,
+    deleted_by INTEGER REFERENCES accounts(account_id) ON DELETE SET NULL
 );
 CREATE TABLE IF NOT EXISTS report_collaboration (
     report_id TEXT PRIMARY KEY REFERENCES workspace_reports(report_id) ON DELETE CASCADE,
     base_version INTEGER NOT NULL,
     revision INTEGER NOT NULL DEFAULT 0,
     title TEXT NOT NULL,
-    body TEXT NOT NULL
+    body TEXT NOT NULL,
+    lifecycle_notice TEXT,
+    notice_at INTEGER,
+    restored_revision INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS report_versions (
+    report_id TEXT NOT NULL REFERENCES workspace_reports(report_id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    charts_json TEXT NOT NULL,
+    author_id INTEGER REFERENCES accounts(account_id) ON DELETE SET NULL,
+    saved_at INTEGER NOT NULL,
+    restored_from INTEGER,
+    PRIMARY KEY(report_id,version)
+);
+CREATE TABLE IF NOT EXISTS workspace_events (
+    event_id INTEGER PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    event_key TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    event TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    latency INTEGER,
+    UNIQUE(workspace_id,event_key)
+);
+CREATE INDEX IF NOT EXISTS workspace_events_time ON workspace_events(workspace_id,occurred_at,event_id);
 CREATE TABLE IF NOT EXISTS report_edit_operations (
     report_id TEXT NOT NULL REFERENCES report_collaboration(report_id) ON DELETE CASCADE,
     revision INTEGER NOT NULL,
@@ -382,6 +411,20 @@ CREATE TABLE IF NOT EXISTS command_targets (
     access_type TEXT NOT NULL CHECK(access_type IN ('read','write','define')),
     PRIMARY KEY(command_id,table_name,access_type)
 );
+CREATE TABLE IF NOT EXISTS stale_preview_events (
+    command_id INTEGER PRIMARY KEY REFERENCES sql_commands(command_id) ON DELETE CASCADE,
+    rejected_at TEXT NOT NULL,
+    database_id INTEGER NOT NULL,
+    account_id INTEGER REFERENCES accounts(account_id) ON DELETE SET NULL,
+    resources_json TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK(reason IN ('preview_changed','preview_missing')),
+    elapsed_seconds REAL NOT NULL,
+    last_command_id INTEGER,
+    last_account_id INTEGER REFERENCES accounts(account_id) ON DELETE SET NULL,
+    last_executed_at TEXT,
+    exact_retry_command_id INTEGER,
+    exact_retry_at TEXT
+);
 CREATE TABLE IF NOT EXISTS results (
     result_id INTEGER PRIMARY KEY,
     command_id INTEGER NOT NULL UNIQUE REFERENCES sql_commands(command_id),
@@ -389,6 +432,18 @@ CREATE TABLE IF NOT EXISTS results (
     result_type TEXT NOT NULL CHECK(result_type IN ('table','summary','message')),
     output_text TEXT NOT NULL,
     payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS postgres_execution_intents (
+    operation_id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    changes INTEGER CHECK(changes>=-1)
+);
+CREATE TABLE IF NOT EXISTS database_undo_snapshots (
+    command_id INTEGER PRIMARY KEY REFERENCES sql_commands(command_id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    encrypted TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    undo_command_id INTEGER REFERENCES sql_commands(command_id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS requests_session ON requests(session_id,request_id);
 CREATE INDEX IF NOT EXISTS commands_request ON sql_commands(request_id,command_id);
@@ -522,6 +577,16 @@ class Repository:
                     connection.execute("ALTER TABLE workspace_reports ADD COLUMN charts_json TEXT NOT NULL DEFAULT '[]'")
                 if "charts_revision" not in report_columns:
                     connection.execute("ALTER TABLE workspace_reports ADD COLUMN charts_revision INTEGER NOT NULL DEFAULT 0")
+                if "deleted_at" not in report_columns:
+                    connection.execute("ALTER TABLE workspace_reports ADD COLUMN deleted_at INTEGER")
+                if "deleted_by" not in report_columns:
+                    connection.execute("ALTER TABLE workspace_reports ADD COLUMN deleted_by INTEGER REFERENCES accounts(account_id) ON DELETE SET NULL")
+                live_columns = {row[1] for row in connection.execute("PRAGMA table_info(report_collaboration)")}
+                if "lifecycle_notice" not in live_columns:
+                    connection.execute("ALTER TABLE report_collaboration ADD COLUMN lifecycle_notice TEXT")
+                    connection.execute("ALTER TABLE report_collaboration ADD COLUMN notice_at INTEGER")
+                if "restored_revision" not in live_columns:
+                    connection.execute("ALTER TABLE report_collaboration ADD COLUMN restored_revision INTEGER NOT NULL DEFAULT 0")
                 if "account_id" not in {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}:
                     connection.execute("ALTER TABLE sessions ADD COLUMN account_id INTEGER REFERENCES accounts(account_id)")
                 if "conversation_after" not in {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}:
@@ -948,7 +1013,7 @@ class Repository:
             raise RepositoryError("Unknown command for this session.")
         result = dict(row)
         presentation = json.loads(result.pop("presentation_json", None) or "{}")
-        result.update({key: presentation[key] for key in ("visualization", "chart") if key in presentation})
+        result.update({key: presentation[key] for key in ("visualization", "chart", "undo_of") if key in presentation})
         result["sql"] = result.pop("sql_text")
         result["requires_confirmation"] = bool(result["requires_confirmation"])
         result["targets"] = [dict(target) for target in connection.execute("SELECT table_id,table_name,access_type FROM command_targets WHERE command_id=? ORDER BY table_name,access_type", (command_id,))]
@@ -1036,12 +1101,50 @@ class Repository:
             self._update_request(connection, command["request_id"])
             return self._command(connection, command_id)
 
-    def fail_command(self, command_id, error):
+    @staticmethod
+    def _record_stale_preview(connection, command, reason, rejected_at):
+        session = Repository._session(connection, command["session_id"])
+        command_id = command["command_id"]
+        targets = sorted({target["table_name"] for target in command["targets"]})
+        last = connection.execute("""
+            SELECT c.command_id,s.account_id,c.completed_at
+            FROM sql_commands c JOIN requests r USING(request_id) JOIN sessions s USING(session_id)
+            WHERE s.database_id=? AND c.status='executed' AND c.kind!='SELECT'
+            AND EXISTS(
+                SELECT 1 FROM command_targets prior JOIN command_targets rejected
+                ON prior.table_name=rejected.table_name
+                WHERE prior.command_id=c.command_id AND prior.access_type!='read' AND rejected.command_id=?
+            )
+            ORDER BY c.completed_at DESC,c.command_id DESC LIMIT 1
+        """, (session["database_id"], command_id)).fetchone()
+        elapsed = (datetime.fromisoformat(rejected_at) - datetime.fromisoformat(command["created_at"])).total_seconds()
+        connection.execute("""
+            INSERT INTO stale_preview_events(command_id,rejected_at,database_id,account_id,resources_json,reason,
+                elapsed_seconds,last_command_id,last_account_id,last_executed_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+        """, (command_id, rejected_at, session["database_id"], session["account_id"], json.dumps(targets),
+              reason, max(0, elapsed), *(tuple(last) if last else (None, None, None))))
+        connection.execute("""
+            DELETE FROM stale_preview_events WHERE command_id IN (
+                SELECT command_id FROM stale_preview_events ORDER BY rejected_at DESC,command_id DESC LIMIT -1 OFFSET 2000
+            )
+        """)
+
+    def fail_command(self, command_id, error, *, stale_reason=None, recovery=False):
         with self._connection(write=True) as connection:
             command = self._command(connection, command_id)
             if command["status"] not in {"pending", "running"}:
                 raise RepositoryError("This command has already been handled.")
-            connection.execute("UPDATE sql_commands SET status='failed',error=?,completed_at=? WHERE command_id=?", (str(error), _now(), command_id))
+            completed_at = _now()
+            connection.execute("UPDATE sql_commands SET status='failed',error=?,completed_at=? WHERE command_id=?", (str(error), completed_at, command_id))
+            if stale_reason:
+                self._record_stale_preview(connection, command, stale_reason, completed_at)
+            from .observability import command_event
+            event, outcome = "Database execution", "Failed"
+            if stale_reason:
+                event, outcome = "Confirmation rejected", "Stale preview"
+            elif recovery:
+                event, outcome = "PostgreSQL recovery", "Not committed"
+            command_event(connection, command, event, outcome, completed_at)
             self._update_request(connection, command["request_id"])
             return self._command(connection, command_id)
 
@@ -1069,7 +1172,27 @@ class Repository:
             if command["kind"] == "DML":
                 affected = payload.get("changes", payload.get("rows_affected", 0)) if isinstance(payload, dict) else 0
                 connection.execute("UPDATE dml_commands SET rows_affected=? WHERE command_id=?", (int(affected or 0), command_id))
-            connection.execute("UPDATE sql_commands SET status='executed',completed_at=? WHERE command_id=?", (_now(), command_id))
+            completed_at = _now()
+            connection.execute("UPDATE sql_commands SET status='executed',completed_at=? WHERE command_id=?", (completed_at, command_id))
+            from .observability import command_event
+            recovered = isinstance(payload, dict) and payload.get("recovered")
+            command_event(connection, command, "PostgreSQL recovery" if recovered else "Database execution",
+                          "Committed" if recovered else "Completed", completed_at)
+            if command["kind"] != "SELECT" and session["account_id"] is not None:
+                # Attribute only a later, identical command from the same account and database.
+                connection.execute("""
+                    UPDATE stale_preview_events SET exact_retry_command_id=?,exact_retry_at=? WHERE command_id=(
+                        SELECT e.command_id FROM stale_preview_events e JOIN sql_commands rejected USING(command_id)
+                        WHERE e.database_id=? AND e.account_id=? AND e.rejected_at < ?
+                            AND e.exact_retry_command_id IS NULL AND rejected.sql_text=?
+                        ORDER BY e.rejected_at DESC,e.command_id DESC LIMIT 1
+                    )
+                """, (command_id, completed_at, session["database_id"], session["account_id"],
+                      command["created_at"], command["sql"]))
+                match = connection.execute("SELECT command_id FROM stale_preview_events WHERE exact_retry_command_id=?", (command_id,)).fetchone()
+                if match:
+                    command_event(connection, command, "Matching subsequent command", "Completed", completed_at,
+                                  original=match["command_id"])
             self._update_request(connection, command["request_id"])
             return self._command(connection, command_id)
 

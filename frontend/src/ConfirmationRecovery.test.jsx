@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { CommandOutput } from './components/CommandResult';
 import { useWorkbench } from './hooks/useWorkbench';
 
 const session = { session_id: 'schema-session', tables: ['customers'], conversation_after: 0 };
@@ -34,7 +35,12 @@ function Harness() {
       <p role="status">{workbench.pending ? 'Change pending' : 'Ready'}</p>
       <p>{workbench.message}</p>
       {workbench.feed.map((item) => (
-        <p key={item.request_id}>{item.commands[0]?.status}</p>
+        <div key={item.request_id}>
+          <p>{item.commands[0]?.status}</p>
+          {item.commands[0]?.can_reconcile && (
+            <CommandOutput command={item.commands[0]} onDecide={workbench.decide} />
+          )}
+        </div>
       ))}
       <button
         disabled={!workbench.pending || workbench.workingCommands.size > 0}
@@ -128,3 +134,41 @@ it.each([true, false])(
     expect(fetch.mock.calls.filter(([, options]) => options.method === 'POST')).toHaveLength(1);
   },
 );
+
+it('checks a running PostgreSQL command through the reconciliation endpoint', async () => {
+  let recovered = false;
+  fetch.mockImplementation((path) => {
+    if (path === '/api/status') return response(session);
+    if (path.startsWith('/api/history'))
+      return response({
+        requests: [
+          {
+            ...request,
+            commands: [
+              {
+                ...command,
+                status: recovered ? 'executed' : 'running',
+                can_reconcile: !recovered,
+              },
+            ],
+          },
+        ],
+      });
+    if (path === '/api/commands/reconcile') {
+      recovered = true;
+      return response({ ...command, status: 'executed', recovered: true, can_reconcile: false });
+    }
+    throw new Error('Unexpected request');
+  });
+  const user = userEvent.setup();
+  render(<Harness />);
+  await user.click(await screen.findByRole('button', { name: 'Check execution status' }));
+  await screen.findByText('executed');
+  const writes = fetch.mock.calls.filter(([, options]) => options.method === 'POST');
+  expect(writes).toHaveLength(1);
+  expect(writes[0][0]).toBe('/api/commands/reconcile');
+  expect(JSON.parse(writes[0][1].body)).toMatchObject({
+    command_id: command.command_id,
+    confirmation_token: command.confirmation_token,
+  });
+});

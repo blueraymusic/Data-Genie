@@ -63,6 +63,11 @@ def create_database(user, payload):
 
 def get(handler, path, user):
     account_id = user["account_id"]
+    observability = re.fullmatch(r"/api/workspaces/([A-Za-z0-9-]+)/observability", path)
+    if observability:
+        from .observability import workspace_feed
+        handler.json(workspace_feed(workbench.get_repository(), account_id, observability[1]))
+        return True
     database_download = re.fullmatch(r'/api/databases/([1-9][0-9]*)/download', path)
     if database_download:
         from .database_lifecycle import export_database
@@ -105,6 +110,11 @@ def get(handler, path, user):
             handler.json({'error': str(error), 'code': 'pdf_export_unavailable'}, 503)
             return True
         handler.send_body(content, 'application/pdf', filename=report_pdf.filename(report['title']))
+        return True
+    history = re.fullmatch(r"/api/workspaces/([A-Za-z0-9-]+)/reports/([A-Za-z0-9-]+)/versions(?:/([1-9][0-9]{0,17}))?", path)
+    if history:
+        handler.json(ReportStore(workbench.get_repository()).report_versions(
+            account_id, history[1], history[2], int(history[3]) if history[3] else None))
         return True
     match = re.fullmatch(r"/api/workspaces/([A-Za-z0-9-]+)", path)
     if match:
@@ -153,17 +163,27 @@ def post(handler, path, user):
     report_live = re.fullmatch(r"/api/workspaces/([A-Za-z0-9-]+)/reports/([A-Za-z0-9-]+)/live", path)
     if report_live:
         from .report_collaboration import ReportCollaboration
-        handler.json(ReportCollaboration(workbench.get_repository()).edit(account_id, report_live[1], report_live[2], payload))
+        result = ReportCollaboration(workbench.get_repository()).edit(account_id, report_live[1], report_live[2], payload)
+        handler.json(result, 400 if 'error' in result else 200)
         return True
-    report_delete = re.fullmatch(r"/api/workspaces/([A-Za-z0-9-]+)/reports/([A-Za-z0-9-]+)/delete", path)
-    if report_delete:
-        handler.json(ReportStore(workbench.get_repository()).delete_report(
-            account_id, report_delete[1], report_delete[2], payload.get('version')))
+    history_restore = re.fullmatch(r"/api/workspaces/([A-Za-z0-9-]+)/reports/([A-Za-z0-9-]+)/versions/([1-9][0-9]{0,17})/restore", path)
+    if history_restore:
+        result = ReportStore(workbench.get_repository()).restore_version(
+            account_id, history_restore[1], history_restore[2], int(history_restore[3]), payload)
+        handler.json(result, 409 if 'error' in result else 200)
         return True
-    report_move = re.fullmatch(r"/api/workspaces/([A-Za-z0-9-]+)/reports/([A-Za-z0-9-]+)/move", path)
-    if report_move:
-        handler.json(ReportStore(workbench.get_repository()).move_report(
-            account_id, report_move[1], report_move[2], payload.get('workspace_id'), payload.get('version')))
+    lifecycle = re.fullmatch(r"/api/workspaces/([A-Za-z0-9-]+)/reports/([A-Za-z0-9-]+)/(delete|move|restore)", path)
+    if lifecycle:
+        workspace_id, report_id, action = lifecycle.groups()
+        service = ReportStore(workbench.get_repository())
+        version = payload.get('version')
+        if action == 'move':
+            result = service.move_report(account_id, workspace_id, report_id, payload.get('workspace_id'), version)
+        elif action == 'restore':
+            result = service.restore_report(account_id, workspace_id, report_id, version)
+        else:
+            result = service.delete_report(account_id, workspace_id, report_id, version)
+        handler.json(result, 409 if 'error' in result else 200)
         return True
     match = re.fullmatch(r"/api/workspaces/([A-Za-z0-9-]+)/(invite|members|remove|grants|invitations/revoke|open|attach|delete)", path)
     if not match:

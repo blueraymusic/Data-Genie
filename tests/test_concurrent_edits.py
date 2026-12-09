@@ -1,16 +1,21 @@
 """Independent team sessions must not confirm changes against a stale preview."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+import json
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from threading import Barrier
 import time
 import unittest
 from unittest.mock import patch
 
-from backend import preview_guard, workbench
+from backend import observability, preview_guard, workbench
+from backend.connections import PostgresConnector
 from backend.workspaces import WorkspaceStore
 from tests import test_workspace_postgres as postgres_harness
 
@@ -39,7 +44,7 @@ class ConcurrentEditTests(unittest.TestCase):
             ).lastrowid for email in ("owner@example.test", "member@example.test")]
         self.owner_session = workbench.start_session("Owner", "Fixture", "owner@example.test", path=self.path, account_id=self.owner)["session_id"]
         service = WorkspaceStore(self.repository)
-        workspace = service.create_workspace(self.owner, "Shared fixture")["workspace_id"]
+        workspace = self.workspace_id = service.create_workspace(self.owner, "Shared fixture")["workspace_id"]
         database_id = self.repository.get_session(self.owner_session)["database_id"]
         service.attach_database(self.owner, workspace, database_id)
         invitation = service.invite(self.owner, workspace, "member@example.test")
@@ -84,6 +89,44 @@ class ConcurrentEditTests(unittest.TestCase):
                     self.confirm(self.owner_session, pending)
                 self.assertEqual(self.rows(), before)
 
+    def test_stale_event_records_metadata_and_only_links_a_later_successful_exact_retry(self):
+        sql = "UPDATE customers SET name='fixture private value' WHERE id=1"
+        pending = self.prepare(self.owner_session, sql)
+        winner = self.prepare(self.member_session, "UPDATE customers SET balance=42 WHERE id=1")
+        self.confirm(self.member_session, winner)
+        with self.assertRaises(preview_guard.StalePreview):
+            self.confirm(self.owner_session, pending)
+
+        def event():
+            with self.repository._connection() as connection:
+                return dict(connection.execute("SELECT * FROM stale_preview_events").fetchone())
+
+        rejected = event()
+        self.assertEqual(rejected["command_id"], pending["command_id"])
+        self.assertEqual(rejected["account_id"], self.owner)
+        self.assertEqual(rejected["database_id"], self.repository.get_session(self.owner_session)["database_id"])
+        self.assertEqual(json.loads(rejected["resources_json"]), ["customers"])
+        self.assertEqual(rejected["reason"], "preview_changed")
+        self.assertEqual(rejected["last_command_id"], winner["command_id"])
+        self.assertEqual(rejected["last_account_id"], self.member)
+        self.assertTrue(rejected["last_executed_at"])
+        self.assertGreaterEqual(rejected["elapsed_seconds"], 0)
+        self.assertNotIn("fixture private value", repr(rejected))
+        other = self.prepare(self.member_session, sql)
+        self.confirm(self.member_session, other)
+        self.assertIsNone(event()["exact_retry_command_id"])
+        retry = self.prepare(self.owner_session, sql)
+        self.confirm(self.owner_session, retry)
+        self.assertEqual(event()["exact_retry_command_id"], retry["command_id"])
+        self.assertTrue(event()["exact_retry_at"])
+        feed = observability.workspace_feed(self.repository, self.owner, self.workspace_id)
+        self.assertCountEqual([entry["event"] for entry in feed["events"]], [
+            "Database execution", "Confirmation rejected", "Database execution",
+            "Database execution", "Matching subsequent command",
+        ])
+        for private in (sql, "fixture private value", "customers"):
+            self.assertNotIn(private, repr(feed))
+
     def test_read_dependencies_are_guarded_but_unrelated_tables_can_change(self):
         pending = self.prepare(self.owner_session, "UPDATE customers SET balance=(SELECT amount FROM rates WHERE id=1) WHERE id=1")
         other = self.prepare(self.member_session, "UPDATE rates SET amount=7 WHERE id=1")
@@ -113,6 +156,48 @@ class ConcurrentEditTests(unittest.TestCase):
             futures = [pool.submit(confirm, self.owner_session, first), pool.submit(confirm, self.member_session, second)]
             self.assertCountEqual([future.result(timeout=10) for future in futures], ["executed", "stale"])
         self.assertIn(self.rows()[0][1], (100, 200))
+
+    def test_independent_processes_cannot_both_confirm_the_same_row(self):
+        first = self.prepare(self.owner_session, "UPDATE customers SET balance=100 WHERE id=1")
+        second = self.prepare(self.member_session, "UPDATE customers SET balance=200 WHERE id=1")
+        worker = """
+import sys
+from pathlib import Path
+from backend import preview_guard, workbench
+
+workbench.REPOSITORY_PATH = Path(sys.argv[1])
+print('ready', flush=True)
+input()
+try:
+    workbench.confirm_command(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+except preview_guard.StalePreview:
+    print('stale')
+else:
+    print('executed')
+"""
+        processes = []
+        try:
+            for session_id, command in ((self.owner_session, first), (self.member_session, second)):
+                processes.append(subprocess.Popen(
+                    [sys.executable, '-B', '-c', worker, str(self.repository.path), session_id,
+                     str(command['command_id']), command['confirmation_token']],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            for process in processes:
+                self.assertEqual(process.stdout.readline().strip(), 'ready')
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = [pool.submit(process.communicate, '\n', 10) for process in processes]
+                outcomes = []
+                for process, result in zip(processes, results):
+                    output, error = result.result(timeout=12)
+                    self.assertEqual(process.returncode, 0, error)
+                    outcomes.append(output.strip())
+            self.assertCountEqual(outcomes, ['executed', 'stale'])
+            self.assertIn(self.rows()[0][1], (100, 200))
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()
 
     def test_confirmation_holds_database_write_lock_between_check_and_mutation(self):
         pending = self.prepare(self.owner_session, "UPDATE customers SET balance=100 WHERE id=1")
@@ -200,6 +285,169 @@ class PostgresConcurrentEditTests(unittest.TestCase):
 
     def confirm_owner(self, session, pending):
         return workbench.confirm_command(session, pending["command_id"], pending["confirmation_token"])
+
+    def test_known_postgres_commit_survives_repository_history_failure(self):
+        self.share(write=True)
+        pending = self.prepare("UPDATE customers SET amount=100 WHERE id=1")
+        repository = workbench.get_repository()
+        with patch.object(repository, "finish_command", side_effect=OSError("history write unavailable")):
+            with self.assertRaisesRegex(ValueError, "may have committed"):
+                self.confirm(pending)
+        with self.psycopg.connect(self.url) as connection:
+            self.assertEqual(connection.execute(f'SELECT amount FROM "{self.schema}".customers WHERE id=1').fetchone(),
+                             (100,))
+        self.assertEqual(repository.get_command(pending["command_id"])["status"], "running")
+        result = workbench.reconcile_command(self.member_session, pending["command_id"], pending["confirmation_token"])
+        self.assertTrue(result["recovered"])
+        self.assertEqual(repository.get_command(pending["command_id"])["status"], "executed")
+
+    def provision_receipts(self):
+        with self.psycopg.connect(self.url) as connection:
+            connection.execute("CREATE SCHEMA _data_genie_recovery")
+            connection.execute("""CREATE TABLE _data_genie_recovery.execution_receipts (
+                operation_id uuid PRIMARY KEY, changes bigint NOT NULL CHECK(changes>=0))""")
+        self.addCleanup(self.drop_receipts)
+
+    @contextmanager
+    def lose_commit_acknowledgement(self):
+        connect = PostgresConnector.connection
+
+        @contextmanager
+        def connection(connector, read_only=True):
+            with connect(connector, read_only) as active:
+                yield active
+            if not read_only:
+                raise OSError("fixture disconnected after commit")
+
+        with patch.object(PostgresConnector, "connection", connection):
+            yield
+
+    def test_lost_commit_acknowledgement_recovers_on_original_target(self):
+        self.share(write=True)
+        self.provision_receipts()
+        pending = self.prepare("UPDATE customers SET amount=amount+1 WHERE id=1")
+        with self.lose_commit_acknowledgement():
+            with self.assertRaisesRegex(ValueError, "may have committed"):
+                self.confirm(pending)
+        args = self.member_session, pending["command_id"], pending["confirmation_token"]
+        with patch.object(PostgresConnector, "execution_receipt", side_effect=OSError("fixture unavailable")):
+            with self.assertRaisesRegex(ValueError, "may have committed"):
+                workbench.reconcile_command(*args)
+        self.assertTrue(workbench.reconcile_command(*args)["recovered"])
+        self.assertEqual(self.confirm(pending)["changes"], 1)
+        feed = observability.workspace_feed(workbench.get_repository(), self.owner_id, self.workspace_id)
+        self.assertCountEqual([(event["source"], event["event"], event["outcome"]) for event in feed["events"]], [
+            ("PostgreSQL", "PostgreSQL recovery", "Unresolved"),
+            ("PostgreSQL", "PostgreSQL recovery", "Committed"),
+        ])
+        with self.psycopg.connect(self.url) as connection:
+            self.assertEqual(str(connection.execute(
+                f'SELECT amount FROM "{self.schema}".customers WHERE id=1').fetchone()[0]), "13.34")
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM _data_genie_recovery.execution_receipts").fetchone(), (1,))
+
+    def test_lost_commit_acknowledgement_without_receipts_stays_unresolved(self):
+        self.share(write=True)
+        pending = self.prepare("UPDATE customers SET amount=amount+1 WHERE id=1")
+        with self.lose_commit_acknowledgement():
+            with self.assertRaisesRegex(ValueError, "may have committed"):
+                self.confirm(pending)
+        args = self.member_session, pending["command_id"], pending["confirmation_token"]
+        for action in (workbench.reconcile_command, workbench.confirm_command):
+            with self.assertRaisesRegex(ValueError, "may have committed"):
+                action(*args)
+        self.assertEqual(workbench.get_repository().get_command(args[1])["status"], "running")
+        with self.psycopg.connect(self.url) as connection:
+            self.assertEqual(str(connection.execute(
+                f'SELECT amount FROM "{self.schema}".customers WHERE id=1').fetchone()[0]), "13.34")
+
+    def test_receipt_insert_failure_rolls_back_the_user_change(self):
+        self.share(write=True)
+        self.provision_receipts()
+        with self.psycopg.connect(self.url) as connection:
+            connection.execute("""ALTER TABLE _data_genie_recovery.execution_receipts
+                ADD CONSTRAINT fixture_reject_receipt CHECK (changes=0)""")
+        pending = self.prepare("UPDATE customers SET state='Kansas' WHERE id=1")
+        with self.assertRaisesRegex(ValueError, "fixture_reject_receipt"):
+            self.confirm(pending)
+        self.assertEqual(self.rows()[0][2], "Iowa")
+        args = self.member_session, pending["command_id"], pending["confirmation_token"]
+        self.assertEqual(workbench.get_repository().get_command(args[1])["status"], "failed")
+
+    def test_receipt_table_triggers_cannot_discard_a_successful_receipt(self):
+        self.share(write=True)
+        self.provision_receipts()
+        with self.psycopg.connect(self.url) as connection:
+            connection.execute("""CREATE FUNCTION _data_genie_recovery.ignore_receipt() RETURNS trigger
+                LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$""")
+            connection.execute("""CREATE TRIGGER ignore_receipt BEFORE INSERT ON _data_genie_recovery.execution_receipts
+                FOR EACH ROW EXECUTE FUNCTION _data_genie_recovery.ignore_receipt()""")
+        pending = self.prepare("UPDATE customers SET state='Kansas' WHERE id=1")
+        with self.assertRaisesRegex(ValueError, "no enabled triggers or rules"):
+            self.confirm(pending)
+        self.assertEqual(self.rows()[0][2], "Iowa")
+
+    def test_receipt_and_history_reconcile_after_worker_death_at_each_boundary(self):
+        self.share(write=True)
+        self.provision_receipts()
+        repository = workbench.get_repository()
+        worker = """
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from backend import postgres_execution, workbench
+from backend.repository import Repository
+
+workbench.REPOSITORY_PATH = Path(sys.argv[1])
+phase = sys.argv[5]
+target, method, after = {
+    'intent': (postgres_execution.Execution, 'reserve', True),
+    'receipt_before_commit': (postgres_execution.Execution, 'insert_receipt', True),
+    'target_commit': (postgres_execution.Execution, 'record', False),
+    'outcome_commit': (Repository, 'finish_command', False),
+    'history_commit': (Repository, 'finish_command', True),
+}[phase]
+original = getattr(target, method)
+def terminate(*args, **kwargs):
+    if after:
+        original(*args, **kwargs)
+    os._exit(75)
+with patch.object(target, method, terminate):
+    workbench.confirm_command(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+"""
+        sql = "UPDATE customers SET amount=amount+1 WHERE id=1"
+        for index, phase in enumerate(("intent", "receipt_before_commit", "target_commit", "outcome_commit", "history_commit")):
+            with self.subTest(phase=phase):
+                pending = self.prepare(sql)
+                args = self.member_session, pending["command_id"], pending["confirmation_token"]
+                process = subprocess.run(
+                    [sys.executable, "-B", "-c", worker, str(repository.path), *map(str, args), phase],
+                    capture_output=True, text=True, timeout=20)
+                self.assertEqual(process.returncode, 75, process.stderr)
+                with self.assertRaisesRegex(ValueError, "token"):
+                    workbench.reconcile_command(*args[:2], "invalid")
+                if index < 2:
+                    for action in (workbench.reconcile_command, workbench.confirm_command):
+                        with self.assertRaisesRegex(ValueError, "may have committed"):
+                            action(*args)
+                    self.assertNotEqual(repository.get_command(args[1])["status"], "failed")
+                else:
+                    first = workbench.reconcile_command(*args)
+                    second = workbench.confirm_command(*args)
+                    self.assertEqual(first, second)
+                    self.assertEqual(first["changes"], 1)
+                    self.assertEqual(repository.get_command(args[1])["status"], "executed")
+                with self.psycopg.connect(self.url) as connection:
+                    self.assertEqual(str(connection.execute(
+                        f'SELECT amount FROM "{self.schema}".customers WHERE id=1').fetchone()[0]),
+                        f"{12.34 + max(0, index - 1):.2f}")
+                    count = connection.execute("SELECT COUNT(*) FROM _data_genie_recovery.execution_receipts").fetchone()[0]
+                    self.assertEqual(count, max(0, index - 1))
+
+    def drop_receipts(self):
+        with self.psycopg.connect(self.url) as connection:
+            connection.execute("DROP SCHEMA _data_genie_recovery CASCADE")
 
     def test_teammates_update_invalidates_pending_update_and_delete(self):
         owner = self.share(write=True, delete=True)["session_id"]
