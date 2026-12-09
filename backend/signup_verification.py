@@ -2,9 +2,12 @@
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from urllib.request import Request
 
@@ -18,6 +21,8 @@ LIFETIME = 300
 MAX_ATTEMPTS = 3
 GOOGLE_SIGNUP_COOKIE = 'data_genie_google_signup'
 GOOGLE_SIGNUP_PATH = '/api/auth/google/signup-verification'
+_DELIVERY_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='genie-account-email')
+_DELIVERY_SLOTS = threading.BoundedSemaphore(16)
 
 
 def required():
@@ -51,6 +56,27 @@ def send_email(email, subject, message):
         raise ValueError('Account email is temporarily unavailable. Please try again later.') from None
 
 
+def _deliver_email(email, subject, message):
+    try:
+        send_email(email, subject, message)
+    except Exception:
+        logging.getLogger(__name__).warning('Account email delivery failed.')
+    finally:
+        _DELIVERY_SLOTS.release()
+
+
+def queue_account_email(email, subject, message):
+    """Bound email work and keep provider latency out of the request."""
+    if not _DELIVERY_SLOTS.acquire(blocking=False):
+        return False
+    try:
+        _DELIVERY_POOL.submit(_deliver_email, email, subject, message)
+    except RuntimeError:
+        _DELIVERY_SLOTS.release()
+        return False
+    return True
+
+
 def digest(challenge, code):
     return hmac.new(challenge.encode(), str(code).encode(), hashlib.sha256).hexdigest()
 
@@ -65,7 +91,7 @@ class SignupVerification:
         self.repository = repository
         self.accounts = Accounts(repository)
 
-    def start(self, payload, client):
+    def start(self, payload, client, origin=None):
         self.accounts._reserve_attempt(client, 'register')
         names = [str(payload.get(key) or '').strip() for key in ('first_name', 'last_name')]
         from .email_policy import registration_email
@@ -74,7 +100,7 @@ class SignupVerification:
             raise ValueError('Provide your first and last name, up to 100 characters each.')
         self.accounts._reserve_attempt('signup-email:' + token_hash(email), 'register')
         encoded = password_hash(payload.get('password'))
-        return self._issue(names, email, encoded)
+        return self._issue(names, email, encoded, existing_account_origin=origin)
 
     def start_google(self, signup):
         return self._issue((signup.first_name, signup.last_name), signup.email, GOOGLE_PASSWORD_SENTINEL,
@@ -99,7 +125,24 @@ class SignupVerification:
             return {'verification_required': True, 'expires_at': row['expires_at'], 'email': row['email']}
         return None
 
-    def _issue(self, names, email, encoded, *, google_identity=None, detached=False):
+    def _queue_sign_in_help(self, email, origin):
+        from .agent_tokens import AgentTokens
+        budget = AgentTokens(self.repository)
+        try:
+            budget.reserve('signup-sign-in-help:' + email, 1, 15 * 60)
+            budget.reserve('signup-sign-in-help-delivery', 200, 86400)
+        except TooManyAttempts:
+            return
+        queue_account_email(
+            email,
+            'Sign in to your existing Data Genie account',
+            'A Data Genie account already exists for this email address.\n\n'
+            f'Log in: {origin}/signin\n'
+            f'Reset your password: {origin}/forgot-password\n\n'
+            'If you did not try to sign up, you can ignore this email.',
+        )
+
+    def _issue(self, names, email, encoded, *, google_identity=None, detached=False, existing_account_origin=None):
         now = int(time.time())
         # The Google callback owns short cloud transactions. Mail delivery
         # stays outside its lock, including delivery failures.
@@ -126,6 +169,8 @@ class SignupVerification:
                     connection.execute('INSERT INTO google_signup_verifications VALUES(?,?,?)', (key, *google_identity))
             response = {'verification_required': True, 'challenge': challenge, 'expires_at': now + LIFETIME, 'email': email}
             if code is None:
+                if existing_account_origin:
+                    self._queue_sign_in_help(email, existing_account_origin)
                 return response
             try:
                 from .agent_tokens import AgentTokens

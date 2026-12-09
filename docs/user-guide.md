@@ -24,7 +24,7 @@ Use `https://data-genie.space/mcp` in a client supporting custom remote MCP with
 
 ## Your account
 
-On the hosted site, signup sends a six-digit verification code for new email addresses. The account pages also offer **Sign up with Google** and **Continue with Google**. Codes expire after **five minutes** and allow **three incorrect attempts**. A replacement code invalidates the previous one. Resends have a one-minute cooldown and rate limits. The account is created only after verification. For an existing account, use the **Log in** or **Reset your password** links on the verification page.
+On the hosted site, signup sends a six-digit verification code for new email addresses. The account pages also offer **Sign up with Google** and **Continue with Google**. Codes expire after **five minutes** and allow **three incorrect attempts**. A replacement code invalidates the previous one. Resends have a one-minute cooldown and rate limits. The account is created only after verification. For an existing account, email signup sends sign-in help. Use the **Log in** or **Reset your password** links in that email or on the verification page.
 
 Password checks allow three failures per account within a 15-minute window. Choose **Forgot password?** on Log in to request recovery instructions. Every address receives the same on-screen response. Eligible password accounts receive a single-use link valid for 15 minutes when email delivery is configured.
 

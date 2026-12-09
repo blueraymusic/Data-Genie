@@ -548,7 +548,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.json(user)
                 elif parsed.path.endswith("register"):
                     if signup_verification.required():
-                        return self.json(verification.start(payload, self.client_address[0]), 202)
+                        return self.json(verification.start(payload, self.client_address[0], expected), 202)
                     user = accounts.register(payload.get("first_name"), payload.get("last_name"), payload.get("email"), payload.get("password"), self.client_address[0])
                 else:
                     user = accounts.login(payload.get("email"), payload.get("password"), self.client_address[0])

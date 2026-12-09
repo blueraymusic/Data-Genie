@@ -1,28 +1,13 @@
 """Single-use, hashed password recovery tokens with generic request responses."""
 import secrets
 import time
-import logging
-import threading
-from concurrent.futures import ThreadPoolExecutor
 
 from .authentication import Accounts, password_hash, token_hash
-from .signup_verification import send_email
+from .signup_verification import queue_account_email
 
 
 LIFETIME = 15 * 60
 RESPONSE = {'message': 'If an account with a password exists for this email, you will receive instructions to reset it. Check your inbox and spam folder.'}
-_DELIVERY_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='genie-account-email')
-_DELIVERY_SLOTS = threading.BoundedSemaphore(16)
-
-
-def _deliver_email(email, message):
-    try:
-        send_email(email, 'Reset your Data Genie password', message)
-    except Exception:
-        # Do not log the address, provider payload, or recovery secret.
-        logging.getLogger(__name__).warning('Password reset email delivery failed.')
-    finally:
-        _DELIVERY_SLOTS.release()
 
 
 def queue_reset_email(email, message):
@@ -32,14 +17,7 @@ def queue_reset_email(email, message):
     owned by the request's durable transaction. A restart can drop queued email;
     the person can request a fresh link in that case.
     """
-    if not _DELIVERY_SLOTS.acquire(blocking=False):
-        return False
-    try:
-        _DELIVERY_POOL.submit(_deliver_email, email, message)
-    except RuntimeError:
-        _DELIVERY_SLOTS.release()
-        return False
-    return True
+    return queue_account_email(email, 'Reset your Data Genie password', message)
 
 
 class PasswordRecovery:

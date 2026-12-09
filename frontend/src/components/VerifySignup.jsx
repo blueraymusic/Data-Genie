@@ -75,8 +75,8 @@ export function VerifySignup({ initial, onVerified, onRestart, showHeading = tru
     <form className="auth-verification" onSubmit={verify}>
       {showHeading && <h2>Check your email.</h2>}
       <p>
-        If you’re creating a new account, enter the verification code sent to{' '}
-        <strong>{challenge.email}</strong>.
+        If no account exists for <strong>{challenge.email}</strong>, you’ll receive a verification
+        code.
       </p>
       <p className="small muted">
         Already have an account? <Link href="/signin">Log in</Link> or{' '}

@@ -24,6 +24,9 @@ it('offers account recovery and lets new users verify with just the code', async
     <VerifySignup initial={initial} onVerified={complete} onRestart={vi.fn()} />,
     renderOptions,
   );
+  expect(screen.getByText(initial.email).parentElement.textContent).toBe(
+    `If no account exists for ${initial.email}, you’ll receive a verification code.`,
+  );
   expect(screen.getByRole('link', { name: 'Log in' }).getAttribute('href')).toBe('/signin');
   expect(screen.getByRole('link', { name: 'reset your password' }).getAttribute('href')).toBe(
     '/forgot-password',

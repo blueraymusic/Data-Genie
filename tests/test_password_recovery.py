@@ -105,17 +105,18 @@ class PasswordRecoveryTests(HttpHarness, unittest.TestCase):
         self.delivery.assert_not_called()
 
     def test_delivery_does_not_delay_request_or_log_email_or_token_on_failure(self):
-        from backend import password_recovery
+        from backend import signup_verification
         with patch('backend.password_recovery.queue_reset_email', wraps=queue_reset_email), \
-                patch.object(password_recovery._DELIVERY_POOL, 'submit') as submit, \
-                patch('backend.password_recovery.send_email', side_effect=RuntimeError('private provider detail')) as sender:
+                patch.object(signup_verification._DELIVERY_POOL, 'submit') as submit, \
+                patch.object(signup_verification, 'send_email', side_effect=RuntimeError('private provider detail')) as sender:
             result = self.service.start({'email': self.account['email']}, 'recover-fixture', 'http://localhost:8000')
             self.assertEqual(result, RESPONSE)
             sender.assert_not_called()
-            task, email, message = submit.call_args.args
+            task, email, subject, message = submit.call_args.args
+            self.assertEqual(subject, 'Reset your Data Genie password')
             self.assertIn('#token=', message)
-            with self.assertLogs('backend.password_recovery', level='WARNING') as logs:
-                task(email, message)
+            with self.assertLogs('backend.signup_verification', level='WARNING') as logs:
+                task(email, subject, message)
             sender.assert_called_once()
             self.assertNotIn(email, str(logs.output))
             self.assertNotIn('private provider detail', str(logs.output))

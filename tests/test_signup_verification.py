@@ -11,6 +11,7 @@ class SignupVerificationTests(HttpHarness, unittest.TestCase):
         super().setUp()
         self.service = SignupVerification(workbench.get_repository())
         self.delivery = patch('backend.signup_verification.send_code').start()
+        self.sign_in_help = patch('backend.signup_verification.queue_account_email').start()
         self.addCleanup(patch.stopall)
         self.payload = dict(first_name='Code', last_name='Fixture', email='code@example.test', password=self.password)
 
@@ -26,6 +27,7 @@ class SignupVerificationTests(HttpHarness, unittest.TestCase):
             self.assertIsNone(connection.execute('SELECT 1 FROM accounts WHERE email=?', (self.payload['email'],)).fetchone())
             row = dict(connection.execute('SELECT * FROM signup_verifications').fetchone())
         code = self.delivery.call_args.args[1]
+        self.sign_in_help.assert_not_called()
         self.assertNotIn(code, str(row))
         self.assertNotIn(self.password, str(row))
         self.assertNotIn(challenge['challenge'], str(row))
@@ -67,10 +69,9 @@ class SignupVerificationTests(HttpHarness, unittest.TestCase):
         with workbench.get_repository()._connection() as connection:
             self.assertEqual(connection.execute('SELECT COUNT(*) FROM signup_verifications').fetchone()[0], 0)
 
-    def test_existing_email_skips_delivery_on_signup_and_resend(self):
+    def test_existing_email_gets_sign_in_help_once_and_never_gets_a_code(self):
         self.payload['email'] = f"  {self.account['email'].upper()}  "
-        with patch('backend.signup_verification.required', return_value=True), \
-             patch('backend.agent_tokens.AgentTokens.reserve') as delivery_budget:
+        with patch('backend.signup_verification.required', return_value=True):
             status, challenge = self.request('POST', '/api/auth/register', self.payload)
             self.assertEqual(status, 202)
             self.assertEqual(set(challenge), {'verification_required', 'challenge', 'expires_at', 'email'})
@@ -84,7 +85,18 @@ class SignupVerificationTests(HttpHarness, unittest.TestCase):
             self.assertEqual(status, 202)
             self.assertEqual(set(replacement), set(challenge))
             self.assertNotEqual(replacement['challenge'], challenge['challenge'])
-            delivery_budget.assert_not_called()
+            # A fresh signup after the code cooldown still observes the email limit.
+            with workbench.get_repository()._connection(write=True) as connection:
+                connection.execute('UPDATE signup_verifications SET expires_at=expires_at-61')
+            status, replacement = self.request('POST', '/api/auth/register', self.payload)
+            self.assertEqual(status, 202)
+            self.sign_in_help.assert_called_once()
+            email, subject, message = self.sign_in_help.call_args.args
+            self.assertEqual(email, self.account['email'])
+            self.assertIn('existing Data Genie account', subject)
+            self.assertIn('http://127.0.0.1:8000/signin\n', message)
+            self.assertIn('http://127.0.0.1:8000/forgot-password\n', message)
+            self.assertNotIn('#token=', message)
         self.delivery.assert_not_called()
         status, response = self.request('POST', '/api/auth/verify-email',
                                         {'challenge': replacement['challenge'], 'code': '123456'})
@@ -93,6 +105,7 @@ class SignupVerificationTests(HttpHarness, unittest.TestCase):
         self.assertNotIn('Set-Cookie:', self.last_headers)
         with workbench.get_repository()._connection() as connection:
             self.assertEqual(connection.execute('SELECT COUNT(*) FROM accounts').fetchone()[0], 1)
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM password_resets').fetchone()[0], 0)
 
     def test_signup_code_cannot_claim_an_account_created_after_delivery(self):
         challenge, code = self.start()
