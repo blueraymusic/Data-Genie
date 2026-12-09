@@ -9,7 +9,7 @@ import { useLiveRefresh } from '../hooks/useLiveRefresh';
 import { useReportCollaboration } from '../hooks/useReportCollaboration';
 import { setDragPreview } from '../lib/dragPreview';
 
-const blank = { title: '', body: '', published: false };
+const blank = { title: '', body: '', published: false, charts: [] };
 function excerpt(body) {
   const text = (body || '').trim().replace(/\s+/gu, ' ');
   return text.length > 180 ? text.slice(0, 177) + '…' : text || 'Open to read this report.';
@@ -25,6 +25,7 @@ export function WorkspaceReports({
     [selected, setSelected] = useState(null),
     [overlayOpen, setOverlayOpen] = useState(false),
     [draft, setDraft] = useState(null),
+    [chartEditIndex, setChartEditIndex] = useState(null),
     [goal, setGoal] = useState(''),
     [source, setSource] = useState(''),
     [ai, setAi] = useState(false),
@@ -87,10 +88,12 @@ export function WorkspaceReports({
   });
   const editorDisabled =
     disabled || (draft?.report_id && !report?.can_edit) || (live.active && !live.ready);
+  const chartsChanged = draft && draft.charts !== baseline.current.charts;
   function open(item) {
     setOverlayOpen(true);
     setSelected(item?.report_id || null);
     setDraft(null);
+    setChartEditIndex(null);
     setAi(false);
     setError('');
     setMessage('');
@@ -126,23 +129,25 @@ export function WorkspaceReports({
   }
   async function save(event) {
     event.preventDefault();
-    if (disabled || lock.current || viewer) return;
+    if (editorDisabled || lock.current || viewer || chartEditIndex !== null) return;
     lock.current = true;
     setBusy(true);
     setActivity('save');
     setError('');
     try {
       const synced = await live.flush();
-      const payload = synced
-        ? {
-            ...draft,
-            title: synced.title,
-            body: synced.body,
-            published: synced.published,
-            version: synced.base_version,
-            collaboration_revision: synced.revision,
-          }
-        : draft;
+      const { report_id, title, body, published, version, charts } = draft;
+      const payload = {
+        title: synced?.title ?? title,
+        body: synced?.body ?? body,
+        published: synced?.published ?? published,
+        ...(report_id ? { report_id, version: synced?.base_version ?? version } : {}),
+        ...(synced ? { collaboration_revision: synced.revision } : {}),
+        ...(chartsChanged ? { charts } : {}),
+        ...(chartsChanged && report_id
+          ? { charts_revision: baseline.current.charts_revision }
+          : {}),
+      };
       const result = await api(base, { method: 'POST', body: payload });
       setDraft(null);
       setSelected(result.report_id);
@@ -165,9 +170,13 @@ export function WorkspaceReports({
   }
   const hasUnsavedChanges = Boolean(
     draft &&
-    ((live.active
-      ? live.pending || draft.published !== baseline.current.published
-      : ['title', 'body', 'published'].some((field) => draft[field] !== baseline.current[field])) ||
+    (chartsChanged ||
+      chartEditIndex !== null ||
+      (live.active
+        ? live.pending || draft.published !== baseline.current.published
+        : ['title', 'body', 'published'].some(
+            (field) => draft[field] !== baseline.current[field],
+          )) ||
       goal.trim() ||
       source.trim()),
   );
@@ -175,12 +184,17 @@ export function WorkspaceReports({
     if (busy || lock.current) return;
     setOverlayOpen(false);
     setDraft(null);
+    setChartEditIndex(null);
     setAi(false);
   }
   function edit() {
     setError('');
     setMessage('');
-    baseline.current = { ...report };
+    baseline.current = {
+      ...report,
+      charts: report.charts || [],
+      charts_revision: report.charts_revision ?? 0,
+    };
     setDraft({ ...baseline.current });
     setGoal('');
     setSource('');
@@ -220,7 +234,11 @@ export function WorkspaceReports({
     setError('');
     setMessage('');
     try {
-      await api(base, { method: 'POST', body: { ...item, published: !item.published } });
+      const { report_id, title, body, version, published } = item;
+      await api(base, {
+        method: 'POST',
+        body: { report_id, title, body, version, published: !published },
+      });
       setRevision((value) => value + 1);
       window.dispatchEvent(new Event('dg-workspaces-changed'));
       setMessage(
@@ -504,6 +522,8 @@ export function WorkspaceReports({
                       setSource,
                       generate,
                       save,
+                      chartEditIndex,
+                      setChartEditIndex,
                     }}
                     setDraft={live.changeDraft}
                     disabled={editorDisabled}

@@ -109,6 +109,32 @@ class ReportCollaborationHttpTests(HttpHarness, unittest.TestCase):
         self.forbidden('GET', path + '?after=0&client_id=member-tab')
         self.assertEqual(self.edit(path, 'removed-op', ['bad', 5])[0], 403)
 
+    def test_chart_changes_do_not_bypass_live_snapshot_conflicts(self):
+        report, live_path = self.live_draft()
+        self.assertEqual(self.edit(live_path, 'working-op', [5, ' draft'])[0], 200)
+        self.as_user('owner')
+        path = self.route('reports')
+        chart = fixture.CHART
+        status, result = self.request('POST', path, {**report, 'published': True, 'charts': [chart]})
+        self.assertEqual(status, 400, result)
+        self.assertIn('live draft', result['error'])
+        self.assertEqual(self.request('GET', path)[1]['reports'][0]['charts'], [])
+
+        live = self.request('GET', live_path + '?after=0&client_id=owner-tab')[1]['document']
+        reviewed = {**report, 'body': live['body'], 'version': live['base_version'],
+                    'collaboration_revision': live['revision'], 'charts': [chart]}
+        self.assertEqual(self.request('POST', path, reviewed)[0], 200)
+        current = self.request('GET', live_path + '?after=0&client_id=stale-tab')[1]['document']
+        stale = {**reviewed, 'version': current['base_version'], 'collaboration_revision': current['revision'],
+                 'charts': [{**chart, 'title': 'Stale edits'}]}
+        status, result = self.request('POST', path, stale)
+        self.assertEqual(status, 400, result)
+        self.assertIn('charts changed', result['error'])
+        saved = self.request('GET', path)[1]['reports'][0]
+        self.assertEqual(saved['body'], 'ab😀cd draft')
+        self.assertEqual(saved['charts'], [chart])
+        self.assertEqual(saved['charts_revision'], 1)
+
     def test_operation_history_is_bounded_and_old_pending_edits_are_rejected(self):
         report, path = self.live_draft()
         repository = workbench.get_repository()

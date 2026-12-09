@@ -75,6 +75,8 @@ Choose **Reports** in a workspace, then **New report**. Reports open in a full-s
 
 Members can create and edit their own drafts. Once shared, only the owner can edit or unshare a report. Owners can review every report and choose **Share with all workspace members and viewers** when saving. Viewers can read only shared reports and cannot create reports or access the underlying databases, chats, SQL, or History. Drafts are visible only to their author and the owner. Editing a shared report keeps its existing sharing choice; use **Make private** to unshare it explicitly.
 
+In **Write**, choose **Add chart** for a bar chart or line graph. Paste copied query results or spreadsheet cells, or type comma-separated data with headers. Choose a label column and a numeric value column, then use **Preview** to check the chart. A report can contain up to six charts with 30 points each. **Save report** saves the chart values with the reviewed snapshot. Anyone who can read the saved report can see those values and download them in the PDF.
+
 ### Write together live
 
 Save a new report once, then open it for editing on both devices. The report's author and workspace owner can coedit an unpublished draft; existing edit permissions still apply. Connected editors see each other's typing in about one second, with small batches sent after roughly 300 milliseconds. Names identify the other connected editors. Simultaneous edits merge and cursor positions follow incoming text, including emoji and other Unicode characters.
@@ -92,8 +94,6 @@ Choose **Download PDF** on a saved report to keep a copy. Anyone who can read th
 For active reports, only the creator can choose **Delete report**, and only while they are a Member or Owner of the workspace. Confirming permanently removes the saved report. Anyone who can view an archived report may delete it after confirmation, including reports retained from a deleted author in an otherwise active workspace.
 
 For local PDF downloads, install `python3 -m pip install -r backend/requirements-reports.txt` and restart the server. The Azure deployment includes this package.
-
-Charts in shared reports, public links, and scheduled delivery are not included yet.
 
 ## Account deletion, transfers, and archives
 

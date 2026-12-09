@@ -1,6 +1,7 @@
-import { useId, useState } from 'react';
+import { useState } from 'react';
 import { SqlBlock } from './SqlBlock';
 import { ResultTable, Cell } from './ResultTable';
+import { DataChart } from './DataChart';
 import { formatTime } from '../lib/api';
 import { api } from '../lib/api';
 import { resultHeadline, chartNumber, isNumeric } from '../lib/resultData';
@@ -11,110 +12,6 @@ export const operationOf = (command) =>
   (!['read', 'write'].includes(command.operation) && command.operation) ||
   (command.kind === 'SELECT' ? 'SELECT' : command.sql?.trim().split(/\s/)[0]) ||
   'SQL';
-
-function Chart({ rows, type, title }) {
-  const fillId = useId();
-  if (type === 'bar') {
-    const values = rows.map((row) => chartNumber(row.value)),
-      min = Math.min(...values, 0),
-      max = Math.max(...values, 0),
-      range = max - min || 1,
-      zero = (-min / range) * 100;
-    return (
-      <div className="bars" role="img" aria-label={title || 'Values by category'}>
-        {rows.map((row, index) => (
-          <div className="bar" key={index}>
-            <span title={String(row.label)}>{String(row.label ?? 'NULL')}</span>
-            <div className="bar-track">
-              <span className="bar-zero" style={{ left: zero + '%' }} />
-              <i
-                className={values[index] < 0 ? 'negative' : undefined}
-                style={{
-                  left: (values[index] < 0 ? ((values[index] - min) / range) * 100 : zero) + '%',
-                  width: (Math.abs(values[index]) / range) * 100 + '%',
-                }}
-              />
-            </div>
-            <span>
-              <Cell value={row.value} />
-            </span>
-          </div>
-        ))}
-      </div>
-    );
-  }
-  const values = rows.map((row) => chartNumber(row.total)),
-    max = Math.max(...values, 0),
-    min = Math.min(...values, 0),
-    x = (index) => 72 + (index * 536) / Math.max(values.length - 1, 1),
-    y = (value) => 188 - ((value - min) / (max - min || 1)) * 156;
-  return (
-    <svg
-      viewBox="0 0 640 220"
-      className="line-chart"
-      role="img"
-      aria-label={title || 'Trend over time'}
-    >
-      <defs>
-        <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="var(--lapis)" stopOpacity="0.24" />
-          <stop offset="100%" stopColor="var(--lapis)" stopOpacity="0.02" />
-        </linearGradient>
-      </defs>
-      {[
-        ...new Set([
-          min,
-          min + (max - min) / 4,
-          min + (max - min) / 2,
-          min + (3 * (max - min)) / 4,
-          max,
-        ]),
-      ].map((value, index) => (
-        <g key={index}>
-          <line x1="72" x2="608" y1={y(value)} y2={y(value)} stroke="var(--rule)" />
-          <text x="64" y={y(value) + 4} fontSize="10" textAnchor="end" fill="var(--ink-soft)">
-            {value.toLocaleString(undefined, { maximumFractionDigits: 2, notation: 'compact' })}
-          </text>
-        </g>
-      ))}
-      <polygon
-        fill={`url(#${fillId})`}
-        points={`${x(0)},${y(0)} ${values.map((value, index) => x(index) + ',' + y(value)).join(' ')} ${x(values.length - 1)},${y(0)}`}
-      />
-      <polyline
-        fill="none"
-        stroke="var(--lapis)"
-        strokeWidth="3"
-        strokeLinejoin="round"
-        strokeLinecap="round"
-        points={values.map((value, index) => x(index) + ',' + y(value)).join(' ')}
-      />
-      {values.map((value, index) => (
-        <g key={index}>
-          <circle
-            tabIndex="0"
-            aria-label={`${rows[index].period}: ${rows[index].total}`}
-            cx={x(index)}
-            cy={y(value)}
-            r="4.5"
-            fill="var(--lapis)"
-            stroke="var(--paper)"
-            strokeWidth="2"
-          >
-            <title>
-              {rows[index].period}: {rows[index].total}
-            </title>
-          </circle>
-          {(index % Math.max(1, Math.ceil(rows.length / 8)) === 0 || index === rows.length - 1) && (
-            <text x={x(index)} y="212" fontSize="10" textAnchor="middle" fill="var(--ink-soft)">
-              {rows[index].period}
-            </text>
-          )}
-        </g>
-      ))}
-    </svg>
-  );
-}
 
 export function ResultOutput({ command, sessionId, onUseSuggestion, canExport = true }) {
   const data = command.result?.payload || command,
@@ -228,12 +125,8 @@ export function ResultOutput({ command, sessionId, onUseSuggestion, canExport = 
           </div>
           {view === 'chart' ? (
             <>
-              <Chart
-                rows={rows.map((row) =>
-                  type === 'bar'
-                    ? { label: row[chartKeys[0]], value: row[chartKeys[1]] }
-                    : { period: row[chartKeys[0]], total: row[chartKeys[1]] },
-                )}
+              <DataChart
+                points={rows.map((row) => ({ label: row[chartKeys[0]], value: row[chartKeys[1]] }))}
                 type={type}
                 title={spec?.title}
               />

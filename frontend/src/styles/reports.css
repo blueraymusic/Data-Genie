@@ -345,6 +345,77 @@
 .workspace-page .report-overlay .report-body-label textarea::placeholder {
   color: var(--ink-soft);
 }
+.workspace-page .report-chart-manager {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+}
+.workspace-page .report-chart-manager-heading,
+.workspace-page .report-chart-list > li,
+.workspace-page .report-chart-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.workspace-page .report-chart-manager-heading,
+.workspace-page .report-chart-list > li {
+  justify-content: space-between;
+}
+.workspace-page .report-chart-manager-heading h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.workspace-page .report-chart-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.workspace-page .report-chart-list > li,
+.workspace-page .report-chart-editor {
+  padding: 12px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--paper);
+}
+.workspace-page .report-chart-list strong {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.workspace-page .report-chart-list .text-button {
+  min-height: 44px;
+}
+.workspace-page .report-chart-editor,
+.workspace-page .report-chart-editor .report-chart-fields {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.workspace-page .report-chart-editor .report-chart-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+}
+.workspace-page .report-chart-editor input,
+.workspace-page .report-chart-editor select,
+.workspace-page .report-chart-editor textarea {
+  width: 100%;
+  min-width: 0;
+}
+.workspace-page .report-chart-editor textarea {
+  font: 13px/1.5 var(--mono);
+  resize: vertical;
+}
+.workspace-page .report-chart-editor p,
+.workspace-page .report-chart-manager > p {
+  margin: 0;
+}
+.workspace-page .report-chart-editor .report-chart-actions {
+  justify-content: flex-end;
+}
 .workspace-page .report-overlay .report-title-label input:focus-visible,
 .workspace-page .report-overlay .report-body-label textarea:focus-visible {
   outline: 2px solid var(--lapis);

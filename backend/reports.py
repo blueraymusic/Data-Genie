@@ -1,9 +1,46 @@
 """Workspace reports are reviewed snapshots, never a grant to the source database."""
+import json
 import time
 import uuid
 
 from .workspaces import WorkspaceStore, _serialized
 from . import gemini_provider, settings
+
+
+def _chart_text(value, limit, description):
+    text = value.strip() if isinstance(value, str) else ''
+    if not 1 <= len(text) <= limit:
+        raise ValueError(f'{description} must contain 1 to {limit} characters.')
+    try:
+        text.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'{description} contains invalid text.') from None
+    return text
+
+
+def _report_charts(charts):
+    if not isinstance(charts, list) or len(charts) > 6:
+        raise ValueError('A report can include up to six charts.')
+    normalized = []
+    for chart in charts:
+        if not isinstance(chart, dict) or chart.get('type') not in ('bar', 'line'):
+            raise ValueError('Choose a bar chart or line graph.')
+        points = chart.get('points')
+        if not isinstance(points, list) or not 1 <= len(points) <= 30:
+            raise ValueError('Each chart needs 1 to 30 data points.')
+        rows = []
+        for point in points:
+            value = point.get('value') if isinstance(point, dict) else None
+            if type(value) not in (int, float) or not -(2**53 - 1) <= value <= 2**53 - 1:
+                raise ValueError('Chart values must be finite numbers within the supported range.')
+            rows.append({'label': _chart_text(point.get('label'), 80, 'Each data label'), 'value': value})
+        normalized.append({
+            'type': chart['type'], 'title': _chart_text(chart.get('title'), 120, 'Each chart title'),
+            'x_label': _chart_text(chart.get('x_label'), 80, 'Each horizontal axis label'),
+            'y_label': _chart_text(chart.get('y_label'), 80, 'Each vertical axis label'),
+            'points': rows,
+        })
+    return normalized
 
 
 class ReportStore(WorkspaceStore):
@@ -17,7 +54,9 @@ class ReportStore(WorkspaceStore):
     @staticmethod
     def _permissions(workspace, row, account_id):
         archived = bool(workspace['archived_at'] or row['author_deleted'])
-        return {**dict(row), 'published': bool(row['published']), 'archived': archived,
+        snapshot = dict(row)
+        snapshot['charts'] = json.loads(snapshot.pop('charts_json'))
+        return {**snapshot, 'published': bool(row['published']), 'archived': archived,
                 'can_share': not archived and workspace['role'] == 'owner',
                 'can_move': not archived and workspace['role'] == 'owner',
                 'live_editing': not archived and (workspace['role'] == 'owner' or (workspace['role'] == 'member' and row['author_id'] == account_id and not row['published'])),
@@ -105,6 +144,7 @@ class ReportStore(WorkspaceStore):
         published = payload.get('published', False)
         if agent_draft and published:
             raise PermissionError('Agents can save private drafts only.')
+        charts = _report_charts(payload['charts']) if 'charts' in payload else None
         report_id = payload.get('report_id')
         if report_id is not None and (not isinstance(report_id, str) or not report_id.strip() or len(report_id) > 100):
             raise ValueError('Choose a valid report.')
@@ -126,14 +166,25 @@ class ReportStore(WorkspaceStore):
                     raise PermissionError('This report is not available for editing.')
                 if type(payload.get('version')) is not int or payload['version'] != row['version']:
                     raise ValueError('This report changed in another session. Reopen it before saving.')
+                charts_json = row['charts_json']
+                charts_changed = charts is not None and charts != json.loads(charts_json)
+                if charts_changed:
+                    revision = payload.get('charts_revision')
+                    if type(revision) is not int or revision != row['charts_revision']:
+                        raise ValueError('The charts changed in another session. Reopen the report before saving chart changes.')
+                    charts_json = json.dumps(charts, ensure_ascii=False, separators=(',', ':'))
                 from .report_collaboration import save_snapshot
-                save_snapshot(connection, row, payload)
-                connection.execute('''UPDATE workspace_reports SET title=?,body=?,published=?,updated_at=?,version=version+1 WHERE report_id=?''',
-                                   (title.strip(), body.strip(), int(published), now, report_id))
+                save_snapshot(connection, row, payload, charts_changed=charts_changed)
+                connection.execute('''UPDATE workspace_reports SET title=?,body=?,charts_json=?,
+                    charts_revision=charts_revision+?,published=?,updated_at=?,version=version+1 WHERE report_id=?''',
+                    (title.strip(), body.strip(), charts_json, int(charts_changed), int(published), now, report_id))
             else:
                 report_id = str(uuid.uuid4())
-                connection.execute('''INSERT INTO workspace_reports(report_id,workspace_id,author_id,title,body,published,created_at,updated_at,version)
-                    VALUES(?,?,?,?,?,?,?,?,1)''', (report_id, workspace_id, account_id, title.strip(), body.strip(), int(published), now, now))
+                connection.execute('''INSERT INTO workspace_reports(report_id,workspace_id,author_id,title,body,
+                    charts_json,charts_revision,published,created_at,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,1)''',
+                    (report_id, workspace_id, account_id, title.strip(), body.strip(),
+                     json.dumps(charts or [], ensure_ascii=False, separators=(',', ':')), int(bool(charts)),
+                     int(published), now, now))
             return {'report_id': report_id}
 
     def generate(self, account_id, workspace_id, payload):

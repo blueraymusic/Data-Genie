@@ -108,13 +108,13 @@ def record(connection, report_id, revision, operation_id, field, operation, old_
         (report_id, report_id))
 
 
-def save_snapshot(connection, row, payload):
+def save_snapshot(connection, row, payload, *, charts_changed):
     """Validate a live revision before the caller updates the saved snapshot."""
     live = connection.execute('SELECT * FROM report_collaboration WHERE report_id=?', (row['report_id'],)).fetchone()
     if live is None:
         return
     requested = payload.get('collaboration_revision')
-    if requested is None and payload.get('published', False) != bool(row['published']) and all(
+    if requested is None and not charts_changed and payload.get('published', False) != bool(row['published']) and all(
             payload[field].strip() == row[field] for field in ('title', 'body')):
         # Sharing controls act on the reviewed snapshot. They must neither
         # publish nor overwrite a coauthor's separate working draft.

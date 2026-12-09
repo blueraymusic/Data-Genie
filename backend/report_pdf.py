@@ -1,4 +1,4 @@
-"""Plain-text report exports; optional PDF libraries never affect core SQLite use."""
+"""Reviewed report exports; optional PDF libraries never affect core SQLite use."""
 from datetime import datetime, timezone
 from functools import lru_cache
 from html import escape
@@ -66,6 +66,86 @@ def filename(title):
     return name + '.pdf'
 
 
+def _chart_plot(chart, width, fonts, ink, lapis, rule):
+    from reportlab.graphics.shapes import Circle, Drawing, Line, PolyLine, Rect, String
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    values = [point['value'] for point in chart['points']]
+    low, high = min(0, *values), max(0, *values)
+    span = high - low or 1
+    left, right, bottom, top = 61, width - 8, 24, 152
+    step = (right - left) / len(values)
+
+    def y(value):
+        return bottom + (value - low) / span * (top - bottom)
+
+    def label(x, position, text, anchor='middle'):
+        plot.add(String(x, position, text, textAnchor=anchor, fillColor=ink,
+                        fontName='GenieSans', fontSize=8))
+
+    plot = Drawing(width, 167)
+    ticks = (low + (high - low) * fraction for fraction in (0, .25, .5, .75, 1))
+    for value in sorted({0, *ticks}):
+        if value != 0 and abs(y(value) - y(0)) < 10:
+            continue
+        plot.add(Line(left, y(value), right, y(value), strokeColor=ink if value == 0 else rule,
+                      strokeWidth=.8 if value == 0 else .5))
+        label(left - 7, y(value) - 3, f'{value:.4g}', 'end')
+
+    positions = [(left + step * (index + .5), y(value)) for index, value in enumerate(values)]
+    if chart['type'] == 'bar':
+        bar_width = min(step * .65, 38)
+        for x, height in positions:
+            plot.add(Rect(x - bar_width / 2, min(y(0), height), bar_width, abs(height - y(0)),
+                          fillColor=lapis, strokeColor=None))
+    else:
+        if len(positions) > 1:
+            plot.add(PolyLine([value for position in positions for value in position],
+                              strokeColor=lapis, strokeWidth=2))
+        for x, height in positions:
+            plot.add(Circle(x, height, 2.8, fillColor=lapis, strokeColor=None))
+    categories = [' '.join(point['label'].split()) for point in chart['points']]
+    if not all(all(ord(character) in fonts['GenieSans'] for character in text)
+               and stringWidth(text, 'GenieSans', 8) <= step - 4 for text in categories):
+        categories = [str(index) for index in range(1, len(values) + 1)]
+    for (x, _), category in zip(positions, categories):
+        label(x, 7, category)
+    return plot
+
+
+def _report_charts(charts, width, fonts, ink, muted, lapis):
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import KeepTogether, Paragraph, Spacer, Table
+
+    rule = colors.HexColor('#d9dfea')
+    caption = ParagraphStyle('ChartTitle', fontName='GenieSansBold', fontSize=14,
+                             leading=20, textColor=ink, spaceAfter=6)
+    axis = ParagraphStyle('ChartAxis', fontName='GenieSans', fontSize=8.5,
+                          leading=12, textColor=muted)
+    horizontal = ParagraphStyle('ChartHorizontalAxis', parent=axis, alignment=TA_CENTER, spaceAfter=8)
+    cell = ParagraphStyle('ChartValue', fontName='GenieSans', fontSize=9, leading=13, textColor=ink)
+
+    for chart in charts:
+        yield KeepTogether([
+            Spacer(1, 16),
+            Paragraph(_paragraph_text(chart['title'], fonts, bold=True), caption),
+            Paragraph(_paragraph_text(chart['y_label'], fonts), axis),
+            _chart_plot(chart, width, fonts, muted, lapis, rule),
+            Paragraph(_paragraph_text(chart['x_label'], fonts), horizontal),
+        ])
+        rows = [[Paragraph(_paragraph_text(label, fonts, bold=True), cell)
+                 for label in ('#', chart['x_label'], chart['y_label'])]]
+        for index, point in enumerate(chart['points'], 1):
+            rows.append([Paragraph(_paragraph_text(label, fonts), cell)
+                         for label in (str(index), point['label'], str(point['value']))])
+        yield Table(rows, colWidths=(38, width - 158, 120), repeatRows=1, spaceAfter=12,
+                    style=[('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#f2f5fb')),
+                           ('LINEBELOW', (0, 0), (-1, -1), .5, rule),
+                           ('VALIGN', (0, 0), (-1, -1), 'TOP')])
+
+
 def render_report(report):
     """Render a saved, already-authorized report without HTML, files, or network IO."""
     try:
@@ -101,6 +181,7 @@ def render_report(report):
              Paragraph(_paragraph_text(metadata, fonts), meta_style)]
     for line in body.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
         story.append(Paragraph(_paragraph_text(line, fonts), body_style) if line.strip() else Spacer(1, 11))
+    story.extend(_report_charts(report.get('charts', []), document.width - 12, fonts, ink, muted, lapis))
 
     def page_chrome(canvas, doc):
         canvas.saveState()

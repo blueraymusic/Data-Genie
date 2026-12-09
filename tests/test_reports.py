@@ -6,6 +6,7 @@ import unittest
 from tests.test_http import HttpHarness
 from tests import test_workspace_http as workspace_fixture
 from backend import report_pdf, reports, workbench
+from backend.repository import Repository
 
 try:
     from pypdf import PdfReader
@@ -13,6 +14,9 @@ except ImportError:
     PdfReader = None
 
 PDF_AVAILABLE = bool(importlib.util.find_spec('reportlab'))
+CHART = {'type': 'bar', 'title': 'Quarterly change', 'x_label': 'Period', 'y_label': 'Growth (%)',
+         'points': [{'label': 'Café <b> & Co.', 'value': -1.25}, {'label': 'Q2', 'value': 0},
+                    {'label': 'Q3', 'value': 500}]}
 
 
 class ReportHttpTests(HttpHarness, unittest.TestCase):
@@ -42,7 +46,8 @@ class ReportHttpTests(HttpHarness, unittest.TestCase):
         self.join('viewer', 'viewer')
         path = self.route('reports')
         self.as_user('member')
-        payload = {'title': 'Monthly summary', 'body': 'Verified source notes.', 'published': False}
+        payload = {'title': 'Monthly summary', 'body': 'Verified source notes.', 'published': False,
+                   'charts': [CHART]}
         status, created = self.request('POST', path, payload)
         self.assertEqual(status, 200, created)
         self.as_user('viewer')
@@ -58,6 +63,9 @@ class ReportHttpTests(HttpHarness, unittest.TestCase):
         self.assertFalse(shared[0]['can_edit'])
         self.assertFalse(shared[0]['can_delete'])
         self.assertTrue(shared[0]['published'])
+        self.assertEqual(shared[0]['charts'], [CHART])
+        self.assertEqual(shared[0]['charts_revision'], 1)
+        self.assertNotIn('charts_json', shared[0])
         self.forbidden('POST', self.route('open'), {'database_id': self.database_id})
         self.as_user('outsider')
         self.forbidden('GET', path)
@@ -104,11 +112,58 @@ class ReportHttpTests(HttpHarness, unittest.TestCase):
         self.as_user('owner')
         self.assertEqual(self.request('GET', self.route('reports'))[1]['reports'][0]['report_id'], report['report_id'])
 
-    def create_report(self, title='Evidence report', body='Verified evidence.', published=False):
-        status, result = self.request('POST', self.route('reports'), {'title': title, 'body': body, 'published': published})
+    def create_report(self, title='Evidence report', body='Verified evidence.', published=False, **fields):
+        status, result = self.request('POST', self.route('reports'),
+                                      {'title': title, 'body': body, 'published': published, **fields})
         self.assertEqual(status, 200, result)
         return next(row for row in self.request('GET', self.route('reports'))[1]['reports']
                     if row['report_id'] == result['report_id'])
+
+    def test_chart_migration_preserves_old_reports(self):
+        report = self.create_report()
+        repository = workbench.get_repository()
+        with repository._connection(write=True) as connection:
+            connection.execute('ALTER TABLE workspace_reports DROP COLUMN charts_json')
+            connection.execute('ALTER TABLE workspace_reports DROP COLUMN charts_revision')
+        stored = reports.ReportStore(Repository(repository.path)).get_report(
+            self.account['account_id'], self.workspace_id, report['report_id'])
+        self.assertEqual(stored['body'], report['body'])
+        self.assertEqual(stored['charts'], [])
+        self.assertEqual(stored['charts_revision'], 0)
+
+    def test_chart_changes_require_current_revision_and_legacy_edits_preserve_charts(self):
+        path = self.route('reports')
+        draft = self.create_report(charts=[{**CHART, 'title': '  Quarterly change  '}])
+        self.assertEqual(draft['charts'], [CHART])
+        self.assertEqual(draft['charts_revision'], 1)
+        legacy_edit = {key: draft[key] for key in ('report_id', 'version', 'title', 'published')}
+        self.assertEqual(self.request('POST', path, {**legacy_edit, 'body': 'New notes'})[0], 200)
+        current = self.request('GET', path)[1]['reports'][0]
+        self.assertEqual(current['charts'], [CHART])
+        self.assertEqual(current['charts_revision'], 1)
+        self.assertEqual(current['body'], 'New notes')
+        for revision in (0, None, True, '1'):
+            status, result = self.request('POST', path, {**current, 'charts': [], 'charts_revision': revision})
+            self.assertEqual(status, 400, result)
+            self.assertIn('charts changed', result['error'])
+        self.assertEqual(self.request('POST', path, {**current, 'charts': []})[0], 200)
+        cleared = self.request('GET', path)[1]['reports'][0]
+        self.assertEqual(cleared['charts'], [])
+        self.assertEqual(cleared['charts_revision'], 2)
+
+    def test_rejects_invalid_or_unbounded_chart_payloads(self):
+        payload = {'title': 'Report', 'body': 'Text'}
+        invalid_sets = [None, {}, [CHART] * 7, [{**CHART, 'type': 'image'}],
+                        [{**CHART, 'title': 'x' * 121}], [{**CHART, 'x_label': '  '}],
+                        [{**CHART, 'points': []}], [{**CHART, 'points': CHART['points'] * 11}]]
+        for value in (None, True, '42', float('nan'), float('inf'), 2**53):
+            invalid_sets.append([{**CHART, 'points': [{'label': 'Item', 'value': value}]}])
+        for label in ('x' * 81, '\ud800'):
+            invalid_sets.append([{**CHART, 'points': [{'label': label, 'value': 0}]}])
+        for charts in invalid_sets:
+            with self.subTest(charts=charts):
+                self.assertEqual(self.request('POST', self.route('reports'), {**payload, 'charts': charts})[0], 400)
+        self.assertEqual(self.request('GET', self.route('reports'))[1]['reports'], [])
 
     def test_only_current_nonviewer_creator_can_delete_draft_or_shared_report(self):
         self.join('member')
@@ -252,6 +307,32 @@ class ReportHttpTests(HttpHarness, unittest.TestCase):
         self.assertNotIn('/JavaScript', pdf.trailer)
         self.assertTrue(all(not page.get('/Annots') for page in pdf.pages))
         self.assertEqual(len(self.request('GET', self.route('reports'))[1]['reports']), 1)
+
+    @unittest.skipUnless(PDF_AVAILABLE and PdfReader, 'Install report and test requirements for PDF content checks.')
+    def test_shared_pdf_contains_vector_charts_and_exact_label_values(self):
+        self.join('viewer', 'viewer')
+        self.as_user('owner')
+        trend = {**CHART, 'type': 'line', 'title': 'Growth over time',
+                 'points': [{'label': 'North\nAmerica', 'value': 12}, {'label': 'South\r\nAmerica', 'value': 24}]}
+        draft = self.create_report(charts=[CHART, trend])
+        self.assertEqual(draft['charts'][1]['points'], trend['points'])
+        path = self.route('reports')
+        target = path + '/' + draft['report_id'] + '/pdf'
+        self.as_user('viewer')
+        self.forbidden('GET', target)
+        self.as_user('owner')
+        self.assertEqual(self.request('POST', path, {**draft, 'published': True})[0], 200)
+        self.as_user('viewer')
+        status, content = self.request('GET', target, raw=True)
+        self.assertEqual(status, 200, content[:200])
+        pdf = PdfReader(BytesIO(content))
+        text = '\n'.join(page.extract_text() for page in pdf.pages)
+        for value in (CHART['title'], trend['title'], CHART['x_label'], CHART['y_label'],
+                      CHART['points'][0]['label'], '-1.25', 'North America', 'South America'):
+            self.assertIn(value, text)
+        operators = [operator for page in pdf.pages for _, operator in page.get_contents().operations]
+        self.assertGreaterEqual(operators.count(b're'), 5)  # Bars plus the two table headings.
+        self.assertIn(b'c', operators)  # Cubic Bézier markers for the line graph.
 
     @unittest.skipUnless(PDF_AVAILABLE and PdfReader, 'Install report and test requirements for PDF content checks.')
     def test_pdf_wraps_long_unbroken_text_and_rejects_unknown_glyphs_explicitly(self):

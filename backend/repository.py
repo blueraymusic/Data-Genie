@@ -209,6 +209,8 @@ CREATE TABLE IF NOT EXISTS workspace_reports (
     author_id INTEGER NOT NULL REFERENCES accounts(account_id),
     title TEXT NOT NULL,
     body TEXT NOT NULL,
+    charts_json TEXT NOT NULL DEFAULT '[]',
+    charts_revision INTEGER NOT NULL DEFAULT 0,
     published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0,1)),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -506,6 +508,8 @@ class Repository:
             connection = self._open()
             try:
                 connection.executescript(SCHEMA)
+                # Check and apply migrations under one writer lock across processes.
+                connection.execute("BEGIN IMMEDIATE")
                 account_columns = {row[1] for row in connection.execute("PRAGMA table_info(accounts)")}
                 if "profile_photo" not in account_columns:
                     connection.execute("ALTER TABLE accounts ADD COLUMN profile_photo TEXT")
@@ -513,6 +517,11 @@ class Repository:
                     connection.execute("ALTER TABLE accounts ADD COLUMN walkthrough_pending INTEGER NOT NULL DEFAULT 0")
                 if "archived_at" not in {row[1] for row in connection.execute("PRAGMA table_info(workspaces)")}:
                     connection.execute("ALTER TABLE workspaces ADD COLUMN archived_at INTEGER")
+                report_columns = {row[1] for row in connection.execute("PRAGMA table_info(workspace_reports)")}
+                if "charts_json" not in report_columns:
+                    connection.execute("ALTER TABLE workspace_reports ADD COLUMN charts_json TEXT NOT NULL DEFAULT '[]'")
+                if "charts_revision" not in report_columns:
+                    connection.execute("ALTER TABLE workspace_reports ADD COLUMN charts_revision INTEGER NOT NULL DEFAULT 0")
                 if "account_id" not in {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}:
                     connection.execute("ALTER TABLE sessions ADD COLUMN account_id INTEGER REFERENCES accounts(account_id)")
                 if "conversation_after" not in {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}:

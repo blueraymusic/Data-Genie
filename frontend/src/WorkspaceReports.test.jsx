@@ -41,6 +41,73 @@ it('lets a member start from a template and save a private draft', async () => {
     JSON.parse(fetch.mock.calls.find(([, options]) => options?.method === 'POST')[1].body),
   ).toMatchObject({ title: 'Weekly review', published: false });
 });
+
+it('adds a chart from pasted results and preserves it in the shared report', async () => {
+  let report = null;
+  fetch.mockImplementation((path, options) => {
+    if (options?.method === 'POST') {
+      report = {
+        ...JSON.parse(options.body),
+        report_id: 'sales',
+        updated_at: 1,
+        version: 1,
+        charts_revision: 1,
+        can_edit: true,
+      };
+      return response({ report_id: report.report_id });
+    }
+    return response({ reports: report ? [report] : [] });
+  });
+  const user = userEvent.setup();
+  render(<WorkspaceReports workspace={{ ...workspace, role: 'owner' }} />);
+  await user.click(await screen.findByRole('button', { name: 'New report' }));
+  await user.type(screen.getByLabelText('Report title'), 'Revenue review');
+  await user.type(screen.getByLabelText('Report', { exact: true }), 'Two periods of sales.');
+  await user.click(screen.getByRole('button', { name: 'Add chart' }));
+  expect(screen.getByRole('button', { name: 'Save report' }).disabled).toBe(true);
+  await user.type(screen.getByLabelText('Chart title'), 'Monthly sales');
+  await user.selectOptions(screen.getByLabelText('Chart type'), 'line');
+  await user.click(screen.getByLabelText('Chart data'));
+  await user.paste('Month\tRegion\tSales\nJan\tNorth\t-2.5\nFeb\tNorth\t9');
+  await user.click(screen.getByRole('button', { name: 'Add to report' }));
+  expect(screen.getByRole('alert').textContent).toContain('data row 1');
+  await user.selectOptions(screen.getByLabelText('Value column'), '2');
+  await user.click(screen.getByRole('button', { name: 'Add to report' }));
+  await user.click(screen.getByRole('button', { name: 'Preview' }));
+  expect(screen.getByRole('img', { name: 'Monthly sales' })).toBeTruthy();
+  expect(fetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+  await user.click(screen.getByRole('checkbox', { name: /Share with all workspace/ }));
+  await user.click(screen.getByRole('button', { name: 'Save report' }));
+  await screen.findByText('Report shared with this workspace.');
+  expect(await screen.findByRole('img', { name: 'Monthly sales' })).toBeTruthy();
+  expect(report).toMatchObject({
+    published: true,
+    charts: [
+      {
+        type: 'line',
+        title: 'Monthly sales',
+        x_label: 'Month',
+        y_label: 'Sales',
+        points: [
+          { label: 'Jan', value: -2.5 },
+          { label: 'Feb', value: 9 },
+        ],
+      },
+    ],
+  });
+
+  await user.click(screen.getByRole('button', { name: 'Edit report' }));
+  await user.click(screen.getByRole('button', { name: 'Edit chart: Monthly sales' }));
+  expect(screen.getByLabelText('Chart data').value).toContain('"Jan","-2.5"');
+  await user.click(screen.getByRole('button', { name: 'Cancel chart edit' }));
+  await user.click(screen.getByRole('button', { name: 'Remove chart: Monthly sales' }));
+  await user.click(screen.getByRole('button', { name: 'Save report' }));
+  await screen.findByText('Report shared with this workspace.');
+  const saves = fetch.mock.calls.filter(([, options]) => options?.method === 'POST');
+  expect(JSON.parse(saves.at(-1)[1].body)).toMatchObject({ charts: [], charts_revision: 1 });
+  await waitFor(() => expect(screen.queryByRole('img', { name: 'Monthly sales' })).toBeNull());
+});
+
 it('generates only after the user supplies notes, and waits for saving', async () => {
   const user = userEvent.setup();
   render(<WorkspaceReports workspace={workspace} />);
@@ -263,6 +330,16 @@ it('keeps a shared report shared when its owner edits the writing', async () => 
     version: 2,
     can_edit: true,
     updated_at: 1,
+    charts_revision: 4,
+    charts: [
+      {
+        type: 'bar',
+        title: 'Orders',
+        x_label: 'Day',
+        y_label: 'Count',
+        points: [{ label: 'Mon', value: 3 }],
+      },
+    ],
   };
   fetch.mockImplementation((path, options) =>
     response(options?.method === 'POST' ? { report_id: 'shared' } : { reports: [report] }),
@@ -276,11 +353,13 @@ it('keeps a shared report shared when its owner edits the writing', async () => 
   await user.click(screen.getByRole('button', { name: 'Save report' }));
   await screen.findByText('Report shared with this workspace.');
   const post = fetch.mock.calls.find(([, options]) => options?.method === 'POST');
-  expect(JSON.parse(post[1].body)).toMatchObject({
+  const payload = JSON.parse(post[1].body);
+  expect(payload).toMatchObject({
     published: true,
     version: 2,
     body: 'Evidence. Checked.',
   });
+  expect(payload).not.toHaveProperty('charts');
 });
 
 it('lets an owner move a report to an owned workspace with its saved version', async () => {

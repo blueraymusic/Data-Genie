@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { Icon } from './Icon';
 import { useEnterMotion } from '../hooks/useMotion';
 import { useAutosizeTextarea } from '../hooks/useAutosizeTextarea';
+import { ReportChartEditor, REPORT_CHART_LIMIT } from './ReportChartEditor';
+import { ReportCharts } from './ReportCharts';
 
 const template = 'Summary\n\nKey findings\n• \n\nEvidence\n\nNext steps\n\nLimitations\n';
 
@@ -22,6 +24,8 @@ export function ReportEditor({
   save,
   onClose,
   live,
+  chartEditIndex,
+  setChartEditIndex,
 }) {
   const bodyInput = useRef(null);
   const sourceInput = useRef(null);
@@ -29,6 +33,10 @@ export function ReportEditor({
     sheet = useRef(null);
   const assistantId = useId();
   const [preview, setPreview] = useState(false);
+  const chartTrigger = useRef(null),
+    chartsHeading = useRef(null);
+  const charts = draft.charts;
+  const editingChart = chartEditIndex !== null;
   useAutosizeTextarea(bodyInput, draft.body, preview);
   useAutosizeTextarea(sourceInput, source, ai);
   const words = draft.body.trim() ? draft.body.trim().split(/\s+/u).length : 0;
@@ -36,8 +44,31 @@ export function ReportEditor({
   useEffect(() => {
     if (!preview) titleInput.current?.focus();
   }, [preview]);
+  useEffect(() => {
+    if (editingChart || !chartTrigger.current) return;
+    const target = chartTrigger.current;
+    chartTrigger.current = null;
+    (target.disabled ? chartsHeading.current : target)?.focus();
+  }, [editingChart]);
+  function changeChart(index, trigger) {
+    chartTrigger.current = trigger;
+    setChartEditIndex(index);
+  }
+  function applyChart(chart) {
+    setDraft((current) => ({
+      ...current,
+      charts:
+        chartEditIndex === -1
+          ? [...current.charts, chart]
+          : current.charts.map((item, index) => (index === chartEditIndex ? chart : item)),
+    }));
+    setChartEditIndex(null);
+  }
   return (
-    <form className="report-editor" onSubmit={save}>
+    <form
+      className="report-editor"
+      onSubmit={(event) => (editingChart ? event.preventDefault() : save(event))}
+    >
       <div className="report-editor-layout">
         <aside className="report-writing-tools" aria-label="Writing tools">
           <div className="report-tools-heading">
@@ -168,7 +199,12 @@ export function ReportEditor({
               <button type="button" aria-pressed={!preview} onClick={() => setPreview(false)}>
                 Write
               </button>
-              <button type="button" aria-pressed={preview} onClick={() => setPreview(true)}>
+              <button
+                type="button"
+                aria-pressed={preview}
+                disabled={editingChart}
+                onClick={() => setPreview(true)}
+              >
                 Preview
               </button>
             </div>
@@ -189,6 +225,7 @@ export function ReportEditor({
                 <p className={'report-text' + (!draft.body.trim() ? ' muted' : '')}>
                   {draft.body || 'Your report will appear here as you write.'}
                 </p>
+                <ReportCharts charts={charts} />
               </article>
             ) : (
               <>
@@ -228,6 +265,77 @@ export function ReportEditor({
                     }
                   />
                 </label>
+                <section className="report-chart-manager" aria-label="Report charts">
+                  <div className="report-chart-manager-heading">
+                    <h3 ref={chartsHeading} tabIndex={-1}>
+                      Charts
+                    </h3>
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={disabled || editingChart || charts.length >= REPORT_CHART_LIMIT}
+                      onClick={(event) => changeChart(-1, event.currentTarget)}
+                    >
+                      <Icon name="plus" />
+                      Add chart
+                    </button>
+                  </div>
+                  {charts.length > 0 && (
+                    <ul className="report-chart-list">
+                      {charts.map((chart, index) => (
+                        <li key={index}>
+                          <div>
+                            <strong>{chart.title}</strong>
+                            <small className="muted">
+                              {chart.type === 'bar' ? 'Bar chart' : 'Line graph'} ·{' '}
+                              {chart.points.length} {chart.points.length === 1 ? 'point' : 'points'}
+                            </small>
+                          </div>
+                          <div className="report-chart-actions">
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={disabled || editingChart}
+                              aria-label={'Edit chart: ' + chart.title}
+                              onClick={(event) => changeChart(index, event.currentTarget)}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={disabled || editingChart}
+                              aria-label={'Remove chart: ' + chart.title}
+                              onClick={() =>
+                                setDraft((current) => ({
+                                  ...current,
+                                  charts: current.charts.filter(
+                                    (_, itemIndex) => itemIndex !== index,
+                                  ),
+                                }))
+                              }
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {charts.length >= REPORT_CHART_LIMIT && (
+                    <p className="small muted">
+                      This report has the maximum of {REPORT_CHART_LIMIT} charts.
+                    </p>
+                  )}
+                  {editingChart && (
+                    <ReportChartEditor
+                      chart={charts[chartEditIndex]}
+                      disabled={disabled}
+                      onApply={applyChart}
+                      onCancel={() => setChartEditIndex(null)}
+                    />
+                  )}
+                </section>
               </>
             )}
           </div>
@@ -268,7 +376,7 @@ export function ReportEditor({
           </button>
           <button
             className="btn pri"
-            disabled={disabled || !draft.title.trim() || !draft.body.trim()}
+            disabled={disabled || editingChart || !draft.title.trim() || !draft.body.trim()}
           >
             {activity === 'save' ? 'Saving…' : 'Save report'}
             {!busy && <Icon name="arrow" />}

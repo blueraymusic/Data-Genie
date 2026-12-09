@@ -75,13 +75,13 @@ export function VerifySignup({ initial, onVerified, onRestart, showHeading = tru
     <form className="auth-verification" onSubmit={verify}>
       {showHeading && <h2>Check your email.</h2>}
       <p>
-        Enter the code sent to <strong>{challenge.email}</strong>.
+        If you’re creating a new account, enter the verification code sent to{' '}
+        <strong>{challenge.email}</strong>.
       </p>
-      {!googleSignup && (
-        <p className="small muted">
-          Already have an account? This check will guide you to login or password reset.
-        </p>
-      )}
+      <p className="small muted">
+        Already have an account? <Link href="/signin">Log in</Link> or{' '}
+        <Link href="/forgot-password">reset your password</Link>.
+      </p>
       <label>
         Verification code
         <input

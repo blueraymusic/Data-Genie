@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import patch
 from backend import workbench
+from backend.authentication import Accounts
 from backend.signup_verification import SignupVerification
 from tests.test_http import HttpHarness
 
@@ -66,10 +67,36 @@ class SignupVerificationTests(HttpHarness, unittest.TestCase):
         with workbench.get_repository()._connection() as connection:
             self.assertEqual(connection.execute('SELECT COUNT(*) FROM signup_verifications').fetchone()[0], 0)
 
-    def test_existing_account_gets_signin_guidance_only_after_mailbox_proof(self):
-        self.payload['email'] = self.account['email']
+    def test_existing_email_skips_delivery_on_signup_and_resend(self):
+        self.payload['email'] = f"  {self.account['email'].upper()}  "
+        with patch('backend.signup_verification.required', return_value=True), \
+             patch('backend.agent_tokens.AgentTokens.reserve') as delivery_budget:
+            status, challenge = self.request('POST', '/api/auth/register', self.payload)
+            self.assertEqual(status, 202)
+            self.assertEqual(set(challenge), {'verification_required', 'challenge', 'expires_at', 'email'})
+            self.assertEqual(challenge['email'], self.account['email'])
+            self.assertNotIn('Set-Cookie:', self.last_headers)
+            proof = {'challenge': challenge['challenge']}
+            self.assertEqual(self.request('POST', '/api/auth/verification/resend', proof)[0], 429)
+            with workbench.get_repository()._connection(write=True) as connection:
+                connection.execute('UPDATE signup_verifications SET expires_at=expires_at-61')
+            status, replacement = self.request('POST', '/api/auth/verification/resend', proof)
+            self.assertEqual(status, 202)
+            self.assertEqual(set(replacement), set(challenge))
+            self.assertNotEqual(replacement['challenge'], challenge['challenge'])
+            delivery_budget.assert_not_called()
+        self.delivery.assert_not_called()
+        status, response = self.request('POST', '/api/auth/verify-email',
+                                        {'challenge': replacement['challenge'], 'code': '123456'})
+        self.assertEqual(status, 400)
+        self.assertNotIn('sign_in_required', response)
+        self.assertNotIn('Set-Cookie:', self.last_headers)
+        with workbench.get_repository()._connection() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM accounts').fetchone()[0], 1)
+
+    def test_signup_code_cannot_claim_an_account_created_after_delivery(self):
         challenge, code = self.start()
-        self.assertEqual(set(challenge), {'verification_required', 'challenge', 'expires_at', 'email'})
+        Accounts(workbench.get_repository()).register('Other', 'Fixture', self.payload['email'], self.password)
         before_cookie = self.cookie
         status, response = self.request('POST', '/api/auth/verify-email', {'challenge': challenge['challenge'], 'code': code})
         self.assertEqual(status, 200)

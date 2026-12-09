@@ -199,7 +199,8 @@ class AgentActions:
         if name == 'list_reports':
             rows = reports.list_reports(self.account_id, self.workspace_id)['reports']
             offset = args.get('offset', 0)
-            return {'reports': [{k: v for k, v in row.items() if k != 'body'} for row in rows[offset:offset + 20]],
+            return {'reports': [{k: v for k, v in row.items() if k not in ('body', 'charts', 'charts_revision')}
+                                for row in rows[offset:offset + 20]],
                     'total': len(rows), 'has_more': offset + 20 < len(rows)}
         if name == 'get_report':
             return reports.get_report(self.account_id, self.workspace_id, args['report_id'])

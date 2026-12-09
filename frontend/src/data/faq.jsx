@@ -219,9 +219,11 @@ export const faqGroups = [
           'publish a report',
           'share reports',
           'export report pdf',
+          'add charts to a report',
+          'include a graph in a report',
         ],
         search:
-          'In Teams open Reports and New report. Write from a blank page, use a template, or draft with Data Genie AI from source notes you supply. Members can edit their own drafts. Owners review and share reports with workspace members and viewers. Viewers see only shared reports, not database rows, chats or SQL. Anyone allowed to read a saved report can Download PDF. Only the creator can Delete an active report while a Member or Owner. Anyone who can view an archived report can delete it, with confirmation. Reports are saved snapshots, not live dashboards.',
+          'In Teams open Reports and New report. Write from a blank page, use a template, or draft with Data Genie AI from source notes you supply. Use Add chart to include a bar chart or line graph. Paste spreadsheet or query results with column headers, choose a label column and a numeric value column, and check the chart in Preview. Chart values are saved with the report and included in PDF exports. Members can edit their own drafts. Owners review and share reports with workspace members and viewers. Viewers can read shared reports. Anyone allowed to read a saved report can Download PDF. Only the creator can Delete an active report while a Member or Owner. Anyone who can view an archived report can delete it, with confirmation.',
         answer: (
           <>
             <p>
@@ -229,6 +231,12 @@ export const faqGroups = [
               template, or draft with Data Genie AI from notes you supply. Members can edit their
               own drafts; the owner reviews and shares them. Viewers see only shared reports.
               Reports are saved snapshots, not live dashboards.
+            </p>
+            <p>
+              Choose <strong>Add chart</strong> to make a bar chart or line graph. Paste spreadsheet
+              or query results with column headers, choose a label column and a numeric value
+              column, and check the chart in <strong>Preview</strong>. Saved reports and PDF
+              downloads include the chart and its values.
             </p>
             <p>
               Anyone who can read a saved report can choose <strong>Download PDF</strong>, including

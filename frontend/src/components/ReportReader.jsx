@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from './Icon';
+import { ReportCharts } from './ReportCharts';
 import { useEnterMotion } from '../hooks/useMotion';
 
 export function ReportReader({
@@ -158,6 +159,7 @@ export function ReportReader({
       )}
       <h3>{report.title}</h3>
       <p className="report-text">{report.body}</p>
+      <ReportCharts charts={report.charts} />
     </article>
   );
 }

@@ -112,13 +112,21 @@ class SignupVerification:
                 previous = connection.execute('SELECT expires_at FROM signup_verifications WHERE email=?', (email,)).fetchone()
                 if previous and previous['expires_at'] - LIFETIME + 60 > now:
                     raise TooManyAttempts(previous['expires_at'] - LIFETIME + 60 - now)
-                challenge, code = secrets.token_urlsafe(32), f'{secrets.randbelow(1000000):06d}'
+                challenge = secrets.token_urlsafe(32)
                 key = challenge_hash(challenge, google_identity is not None)
+                registered = self.accounts._account(connection, 'email', email)
+                code = None if registered else f'{secrets.randbelow(1000000):06d}'
+                # Keep the same response and cooldown for registered addresses.
+                # An empty hash can never match a submitted code.
+                code_hash = digest(challenge, code) if code is not None else ''
                 connection.execute('DELETE FROM signup_verifications WHERE email=?', (email,))
                 connection.execute('INSERT INTO signup_verifications VALUES(?,?,?,?,?,?,?,0)',
-                    (key, digest(challenge, code), *names, email, encoded, now + LIFETIME))
+                    (key, code_hash, *names, email, encoded, now + LIFETIME))
                 if google_identity is not None:
                     connection.execute('INSERT INTO google_signup_verifications VALUES(?,?,?)', (key, *google_identity))
+            response = {'verification_required': True, 'challenge': challenge, 'expires_at': now + LIFETIME, 'email': email}
+            if code is None:
+                return response
             try:
                 from .agent_tokens import AgentTokens
                 AgentTokens(self.repository).reserve('signup-email-delivery', 200, 86400)
@@ -131,7 +139,7 @@ class SignupVerification:
             with transaction():
                 self._discard(key)
             raise
-        return {'verification_required': True, 'challenge': challenge, 'expires_at': now + LIFETIME, 'email': email}
+        return response
 
     def resend(self, payload, client, *, google_challenge=None):
         self.accounts._reserve_attempt(client, 'register')
