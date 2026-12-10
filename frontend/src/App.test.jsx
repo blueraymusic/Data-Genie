@@ -109,15 +109,23 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 describe('React pages and account flow', () => {
-  it('opens local observability from Databases and returns through workspace navigation', async () => {
+  it.each([
+    ['local', true],
+    ['hosted', false],
+  ])('opens %s observability from Databases and the user menu', async (_mode, local) => {
+    vi.stubEnv('DEV', local);
     history.replaceState({}, '', '/databases');
     fetch.mockImplementation((path) =>
       response(
         path === '/api/auth/session'
-          ? { user, csrf_token: 'csrf-test' }
+          ? {
+              user: local ? user : { ...user, developer_observability: true },
+              csrf_token: 'csrf-test',
+            }
           : path === '/api/workspaces'
             ? { workspaces: [{ workspace_id: 'local', name: 'Test workspace', role: 'owner' }] }
             : path === '/api/workspaces/local/observability'
@@ -132,6 +140,7 @@ describe('React pages and account flow', () => {
     await screen.findByRole('heading', { name: 'Developer observability' }, { timeout: 4000 });
     await screen.findByText('No events have been recorded for this workspace.');
     expect(screen.queryByText('Synthetic test events')).toBeNull();
+    expect(Boolean(screen.queryByRole('link', { name: 'View demonstration' }))).toBe(local);
     await events.click(screen.getByRole('button', { name: 'Open user menu' }));
     await events.click(screen.getByRole('button', { name: 'Account & preferences' }));
     await screen.findByRole('heading', { name: 'Account & preferences' });

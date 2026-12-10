@@ -507,6 +507,71 @@ os._exit(75)
             restored = request("GET","/api/schema",session=session)
             self.assertEqual([table["name"] for table in restored["tables"]],["tasks"])
 
+    def test_hosted_undo_and_observability_round_trip_in_the_same_snapshot(self):
+        from cryptography.fernet import Fernet
+        from backend import authentication, workbench
+
+        flags = {"GENIE_CLOUD_STATE": "azure_sql", "GENIE_HOSTED_OBSERVABILITY": "1",
+                 "GENIE_HOSTED_SQLITE_UNDO": "1", "GENIE_CONNECTION_KEY": Fernet.generate_key().decode()}
+        with patch.dict("os.environ", flags), patch.multiple(
+                workbench, REPOSITORY_PATH=self.root / "repository.sqlite3",
+                DATABASE_DIRECTORY=self.root / "databases", UPLOAD_DIRECTORY=self.root / "uploads"):
+            with cloud_state.transaction():
+                accounts = authentication.Accounts(workbench.get_repository())
+                owner = accounts.register("Cloud", "Fixture", "cloud@example.test", "a long cloud fixture password")
+                token = accounts.issue_login(owner["account_id"])
+            headers = {"HTTP_COOKIE": f"{authentication.COOKIE_NAME}={token}",
+                       "HTTP_X_CSRF_TOKEN": authentication.csrf_token(token)}
+
+            def request(path, payload=None, status=200):
+                response = hosted_request(path, method="POST" if payload is not None else "GET",
+                                          payload=payload, headers=headers, origin="https://genie.example.test")
+                result = json.loads(response["body"])
+                self.assertEqual(int(response["status"].split()[0]), status, result)
+                return result
+
+            self.assertTrue(request("/api/auth/session")["user"]["developer_observability"])
+            opened = request("/api/sessions", {"database_mode": "create", "database_name": "cloud"}, status=201)
+            headers["HTTP_X_SESSION_ID"] = opened["session_id"]
+
+            def query(statement):
+                return request("/api/query", {"sql": statement})
+
+            def confirm(command, status=200):
+                return request("/api/commands/confirm", {key: command[key] for key in
+                               ("command_id", "confirmation_token")}, status)
+
+            confirm(query("CREATE TABLE tasks(id INTEGER PRIMARY KEY,title TEXT)"))
+            confirm(query("INSERT INTO tasks VALUES (1,'initial')"))
+            source = query("UPDATE tasks SET title='updated' WHERE id=1")
+            confirm(source)
+
+            # Reset the worker cache. The live route must load both SQLite files
+            # from the same authoritative archive, including the encrypted value.
+            cloud_state.restore(self.root, None)
+            cloud_state._version = None
+            workspaces = request("/api/workspaces")["workspaces"]
+            workspace = next(item["workspace_id"] for item in workspaces if item["kind"] == "personal")
+            feed = request(f"/api/workspaces/{workspace}/observability")
+            self.assertEqual(len(feed["events"]), 3)
+            self.assertNotIn("updated", repr(feed))
+            pending = request("/api/commands/prepare-undo", {"command_id": source["command_id"]})
+            self.store.fail_commit = True
+            try:
+                self.assertFalse(confirm(pending, 503)["retry_safe"])
+            finally:
+                self.store.fail_commit = False
+            self.assertEqual(query("SELECT title FROM tasks")["rows"], [{"title": "updated"}])
+            self.assertEqual(confirm(pending)["changes"], 1)
+            cloud_state.restore(self.root, None)
+            cloud_state._version = None
+            self.assertEqual(confirm(pending)["changes"], 1)
+            self.assertEqual(query("SELECT title FROM tasks")["rows"], [{"title": "initial"}])
+            with patch.object(cloud_state, "OPTIONAL_STATE_RESERVE", cloud_state.MAX_STATE_BYTES):
+                no_snapshot = query("UPDATE tasks SET title='at capacity' WHERE id=1")
+                self.assertEqual(confirm(no_snapshot)["changes"], 1)
+            request("/api/commands/prepare-undo", {"command_id": no_snapshot["command_id"]}, status=400)
+
     def test_authenticated_errors_and_cookie_lifecycle(self):
         from backend import authentication, workbench
 

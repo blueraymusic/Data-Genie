@@ -757,7 +757,7 @@ def _run_authorized_command(session_id, command_id, token=None, summary=None, vi
     try:
         expected = (preview_guard.load(repository, command_id) or {}) if response["operation"] == "write" else None
         options = {"execution": execution} if execution is not None else {}
-        if execution is None and expected is not None and sqlite_undo.enabled():
+        if execution is None and expected is not None and sqlite_undo.can_capture():
             options["snapshot_command_id"] = command_id
         result = execute_sql(command["sql"], response["operation"], expected_guard=expected, **options)
         if execution is not None:
@@ -1059,7 +1059,7 @@ def confirm_command(session_id, command_id, confirmation_token):
 def _undo_access(repository, session):
     access = session_access(repository, session, "write")
     if session.get("connection_id") or not sqlite_undo.permitted(access, _path(), (DATABASE_DIRECTORY, UPLOAD_DIRECTORY)):
-        raise PermissionError("SQLite undo is available to workspace owners on opted-in local managed databases.")
+        raise PermissionError("SQLite undo is available to workspace owners on enabled managed databases.")
     return access
 
 

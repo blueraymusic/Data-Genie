@@ -24,9 +24,7 @@ import AccountPage from './AccountPage';
 import DatabasesPage from './DatabasesPage';
 import SqlPage from './SqlPage';
 const WorkspacesPage = lazy(() => import('./WorkspacesPage'));
-const ObservabilityDashboard = import.meta.env.DEV
-  ? lazy(() => import('../observability/WorkspaceObservability'))
-  : null;
+const ObservabilityDashboard = lazy(() => import('../observability/WorkspaceObservability'));
 import { databaseAccess } from '../lib/access';
 import { DatabaseAccess } from '../components/DatabaseAccess';
 export const viewRoutes = {
@@ -37,11 +35,10 @@ export const viewRoutes = {
   connect: '/databases',
   sql: '/app?view=sql',
   workspaces: '/workspaces',
-  ...(import.meta.env.DEV ? { observability: '/developer/observability' } : {}),
+  observability: '/developer/observability',
 };
 export function viewFromRoute(route) {
-  if (import.meta.env.DEV && route.split(/[?#]/)[0] === viewRoutes.observability)
-    return 'observability';
+  if (route.split(/[?#]/)[0] === viewRoutes.observability) return 'observability';
   if (route.startsWith('/workspaces')) return 'workspaces';
   if (route.startsWith('/history')) return 'history';
   if (route.startsWith('/account')) return 'account';
@@ -57,7 +54,7 @@ const titles = {
   connect: 'Databases',
   sql: 'SQL',
   workspaces: 'Workspaces',
-  ...(import.meta.env.DEV ? { observability: 'Developer observability' } : {}),
+  observability: 'Developer observability',
 };
 
 export default function WorkspaceApp() {
@@ -217,12 +214,16 @@ function WorkspaceContent({ user, logout, liveWorkbench, tourStep }) {
       go('ask');
     }
   }
-  if (import.meta.env.DEV && view === 'observability')
+  if (view === 'observability')
     return (
       <PersonalWorkspace user={user} view={view} onNavigate={go} logout={logout}>
-        <Suspense fallback={<p role="status">Loading observability…</p>}>
-          <ObservabilityDashboard />
-        </Suspense>
+        {import.meta.env.DEV || user.developer_observability ? (
+          <Suspense fallback={<p role="status">Loading observability…</p>}>
+            <ObservabilityDashboard />
+          </Suspense>
+        ) : (
+          <p>Developer observability is disabled on this installation.</p>
+        )}
       </PersonalWorkspace>
     );
   if (workbench.loading)

@@ -65,6 +65,7 @@ STATIC_FILES = {
     "/history": ("frontend/dist/index.html", "text/html; charset=utf-8"),
     "/account": ("frontend/dist/index.html", "text/html; charset=utf-8"),
     "/workspaces": ("frontend/dist/index.html", "text/html; charset=utf-8"),
+    "/developer/observability": ("frontend/dist/index.html", "text/html; charset=utf-8"),
     "/static/design.css": ("frontend/src/styles/design.css", "text/css; charset=utf-8"),
     "/static/favicon.svg": ("frontend/public/favicon.svg", "image/svg+xml"),
 }

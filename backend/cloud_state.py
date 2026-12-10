@@ -6,6 +6,7 @@ commits its snapshot before an HTTP response is released. This deliberately
 serializes requests: it is a small-project adapter, not a scale-out database.
 """
 from contextlib import contextmanager
+from contextvars import ContextVar
 from io import BytesIO
 from pathlib import PurePosixPath
 from pathlib import Path
@@ -32,6 +33,8 @@ class StateLimit(StateUnavailable):
 
 MAX_STATE_BYTES = 64 * 1024 * 1024
 MAX_STATE_FILES = 256
+OPTIONAL_STATE_RESERVE = 4 * 1024 * 1024
+_optional_state = ContextVar("cloud_optional_state", default=False)
 SCRATCH_MARKER = ".cloud-scratch"
 CLEAN_MARKER = ".cloud-clean"
 LOCAL_FILES = {SCRATCH_MARKER, CLEAN_MARKER}
@@ -267,12 +270,16 @@ def transaction():
                 restore(root, previous)
                 _version, _store_identity = revision, identity
             # Compare file contents rather than ZIP timestamps.
-            before = fingerprint(root)
+            before, expanded_size = fingerprint(root)
             stage = "request"
             work_started = True
-            yield
+            capacity = _optional_state.set(expanded_size < MAX_STATE_BYTES - OPTIONAL_STATE_RESERVE)
+            try:
+                yield
+            finally:
+                _optional_state.reset(capacity)
             stage = "snapshot"
-            changed = before != fingerprint(root)
+            changed = before != fingerprint(root)[0]
             if changed:
                 current = snapshot(root)
                 stage = "persist"
@@ -311,9 +318,16 @@ def transaction():
                     log_failure("close", work_started, error)
 
 
+def can_record_optional_state():
+    return _optional_state.get()
+
+
 def fingerprint(root):
     digest = hashlib.sha256()
+    size = 0
     for path in state_files(root):
+        data = path.read_bytes()
+        size += len(data)
         digest.update(path.relative_to(root).as_posix().encode())
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
-    return digest.digest()
+        digest.update(hashlib.sha256(data).digest())
+    return digest.digest(), size

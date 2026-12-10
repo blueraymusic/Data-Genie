@@ -7,6 +7,8 @@ import secrets
 import time
 from dataclasses import dataclass
 
+from . import settings
+
 
 PASSWORD_ITERATIONS = 600_000
 LOGIN_LIFETIME = 12 * 60 * 60
@@ -117,6 +119,8 @@ def public_user(row):
     user["google_linked"] = bool(row["google_linked"]) if "google_linked" in row.keys() else False
     user["profile_photo"] = row["profile_photo"] if "profile_photo" in row.keys() else None
     user["walkthrough_pending"] = bool(row["walkthrough_pending"])
+    if settings.hosted_feature("GENIE_HOSTED_OBSERVABILITY"):
+        user["developer_observability"] = True
     return user
 
 

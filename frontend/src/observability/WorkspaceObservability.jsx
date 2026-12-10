@@ -68,9 +68,11 @@ export default function WorkspaceObservability() {
       >
         Refresh
       </button>
-      <a className="btn quiet" href="/developer-observability.html">
-        View demonstration
-      </a>
+      {import.meta.env.DEV && (
+        <a className="btn quiet" href="/developer-observability.html">
+          View demonstration
+        </a>
+      )}
     </div>
   );
   if (!current || error) {
@@ -85,8 +87,8 @@ export default function WorkspaceObservability() {
         ) : (
           <p role="status">
             {workspaces?.length === 0
-              ? 'Workspace owners can view local observability.'
-              : 'Loading local events…'}
+              ? 'Workspace owners can view observability.'
+              : 'Loading workspace events…'}
           </p>
         )}
       </section>

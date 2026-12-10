@@ -1,6 +1,6 @@
 # Report version history and database undo
 
-The report version workflow and first SQLite undo slice are implemented for local validation. The Azure staging gate remains in effect.
+The report version workflow and limited SQLite undo use the existing reviewed confirmation path.
 
 ## Report version history
 
@@ -14,7 +14,7 @@ The repository retains every saved checkpoint for the life of the report. Restor
 
 ## Database undo and recovery previews
 
-The local opt-in `GENIE_LOCAL_SQLITE_UNDO=1` supports workspace-owner UPDATE statements on managed SQLite files when one literal assignment targets one row by its integer primary key. The encrypted snapshot holds one previous scalar value, a row key, a schema version and the post-update digest. Triggers, foreign key dependencies, additional unique indexes, unsupported statements and large snapshots are ineligible. Snapshots are eligible for seven days and expired snapshots are removed on the next capture.
+Use `GENIE_LOCAL_SQLITE_UNDO=1` locally or `GENIE_HOSTED_SQLITE_UNDO=1` on Azure SQL snapshot hosting. Undo supports workspace-owner UPDATE statements on managed SQLite files when one literal assignment targets one row by its integer primary key. The encrypted snapshot holds one previous scalar value, a row key, a schema version and the post-update digest. Triggers, foreign key dependencies, additional unique indexes, unsupported statements and large snapshots are ineligible. Snapshots are eligible for seven days and expired snapshots are removed on the next capture. Hosting pauses new capture at 128 active snapshots or when less than 4 MiB of archive capacity remains. Hosted snapshots are limited to 8 KiB each. The authoritative archive commits the data and repository together and requires the same encryption key after recovery.
 
 Capture the snapshot while holding the same transaction and locks used to verify and apply the original change. For PostgreSQL, add undo only after receipt support can be required for the target and snapshot durability can be demonstrated across the same commit boundary. An unresolved or failed original command cannot be undone.
 

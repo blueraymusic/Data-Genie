@@ -7,7 +7,6 @@ import {
   SAMPLE_END,
   SOURCES,
   requestBuckets,
-  sampleEvents,
   summarize,
 } from './events';
 
@@ -77,12 +76,7 @@ function RequestChart({ buckets, hours, unit }) {
   );
 }
 
-export function ObservabilityDashboard({
-  events = sampleEvents,
-  end = SAMPLE_END,
-  active,
-  controls,
-}) {
+export function ObservabilityDashboard({ events, end = SAMPLE_END, active, controls }) {
   const [hours, setHours] = useState(24);
   const [source, setSource] = useState('');
   const [outcome, setOutcome] = useState('');
@@ -152,7 +146,7 @@ export function ObservabilityDashboard({
           </p>
         </div>
         <span className="sample-badge">
-          <i aria-hidden="true" /> {active ? 'Local workspace events' : 'Synthetic test events'}
+          <i aria-hidden="true" /> {active ? 'Workspace events' : 'Synthetic test events'}
         </span>
       </header>
       {controls}

@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 
-from . import observability, preview_guard, settings
+from . import cloud_state, observability, preview_guard, settings
 from .connections import CredentialVault
 from .repository import _now
 from .sql_tools import quote_identifier
@@ -19,11 +19,17 @@ _UPDATE = re.compile(rf"UPDATE\s+({_IDENTIFIER})\s+SET\s+({_IDENTIFIER})\s*=\s*{
                      rf"\s+WHERE\s+({_IDENTIFIER})\s*=\s*(-?\d{{1,19}})\s*;?",
                      re.IGNORECASE | re.ASCII)
 _MAX_VALUE_BYTES = 4096
+_MAX_HOSTED_SNAPSHOT_BYTES = 8192
 _RETENTION_SECONDS = 7 * 24 * 60 * 60
 
 
 def enabled():
-    return observability.local_enabled() and settings.value("GENIE_LOCAL_SQLITE_UNDO") == "1"
+    return (observability.local_enabled() and settings.value("GENIE_LOCAL_SQLITE_UNDO") == "1"
+            or settings.hosted_feature("GENIE_HOSTED_SQLITE_UNDO"))
+
+
+def can_capture():
+    return enabled() and (observability.local_enabled() or cloud_state.can_record_optional_state())
 
 
 def permitted(access, path, directories):
@@ -80,9 +86,15 @@ def capture(connection, sql):
 
 def save(repository, command_id, workspace_id, snapshot, guard):
     encrypted = CredentialVault(repository.path).encrypt({**snapshot, "guard": guard})
+    hosted = not observability.local_enabled()
+    if hosted and len(encrypted) > _MAX_HOSTED_SNAPSHOT_BYTES:
+        return
     now = int(time.time())
     with repository._connection(write=True) as connection:
         connection.execute("DELETE FROM database_undo_snapshots WHERE expires_at<=?", (now,))
+        if hosted and connection.execute(
+                "SELECT 1 FROM database_undo_snapshots LIMIT 1 OFFSET 127").fetchone():
+            return
         connection.execute("INSERT INTO database_undo_snapshots VALUES(?,?,?,?,NULL)",
                            (command_id, workspace_id, encrypted, now + _RETENTION_SECONDS))
 

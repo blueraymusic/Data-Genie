@@ -113,7 +113,7 @@ export function WorkspaceHeader({
             <div className="user-menu-panel" id="userMenuPanel">
               <button onClick={() => onNavigate('account')}>Account &amp; preferences</button>
               <button onClick={() => onNavigate('workspaces')}>Team workspaces</button>
-              {import.meta.env.DEV && !preview && (
+              {(import.meta.env.DEV || identity.developer_observability) && !preview && (
                 <button onClick={() => onNavigate('observability')}>Developer observability</button>
               )}
               <Link href="/faq">FAQ &amp; help</Link>

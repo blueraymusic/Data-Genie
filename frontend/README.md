@@ -24,6 +24,6 @@ Keep changes in focused components. Preserve keyboard focus, draft text, visible
 
 Frontend tests live beside the code and run with `npm test`. See the [user guide](../docs/user-guide.md) for expected behavior and the [agent guide](../docs/agents.md) for the browser consent flow.
 
-## Local developer observability
+## Developer observability
 
-Run the local backend and `npm run dev`. Open **Developer observability** from the upper-right user menu or from the links beside your account on **Databases**. You can also go directly to `/developer/observability`. After signing in, select a workspace you own to see its recorded events and current activity counts. Open **View demonstration** or visit `/developer-observability.html` for the synthetic sample. Both views share the workspace theme. The production build and deployment bundle exclude the dashboard and fixtures.
+Open **Developer observability** from the upper-right user menu or from the links beside your account on **Databases**. Select a workspace you own to see its recorded events and current activity counts. Azure SQL hosting requires `GENIE_HOSTED_OBSERVABILITY=1`. In Vite development mode, **View demonstration** opens the synthetic sample at `/developer-observability.html`. The sample data is excluded from the deployment bundle.

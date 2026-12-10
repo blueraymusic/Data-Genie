@@ -87,11 +87,11 @@ Restore data only from a verified checkpoint with an approved recovery scope. Co
 
 Patch the current release while retaining the post-upgrade schema, records and receipts. Recheck report visibility, unknown execution outcomes and confirmation guards before resuming writes.
 
-## Local observability
+## Workspace observability
 
-The signed-in Vite workspace reads the local feed through the existing workspace owner check. Historical events are scoped to the workspace that owned the operation when it was recorded. Older records without this provenance are excluded. The feed caps retention at 2,000 events per workspace and shows up to seven days of recorded activity. It omits SQL, row values, report bodies and raw errors. A matching command records an exact execution match without inferring why a person ran it.
+The signed-in workspace reads the feed through the existing workspace owner check. Historical events are scoped to the workspace that owned the operation when it was recorded. Older records without this provenance are excluded. The feed shows up to seven days of events and omits SQL, row values, report bodies and raw errors. A matching command records an exact execution match without inferring why a person ran it.
 
-Report presence and open database sessions appear separately from historical events. An open database session is a session with no recorded end time. The standalone demonstration uses synthetic events. Hosted configurations disable event capture and feed access.
+Report presence and open database sessions appear separately from historical events. An open database session is a session with no recorded end time. Local storage holds up to 2,000 events per workspace. Azure SQL snapshot hosting can opt in with `GENIE_HOSTED_OBSERVABILITY=1`. It keeps up to 1,000 events across the installation and pauses event capture when less than 4 MiB of snapshot capacity remains. The standalone synthetic demonstration is available in Vite development mode.
 
 ## SQLite WAL evaluation
 

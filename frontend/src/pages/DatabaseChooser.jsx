@@ -33,7 +33,7 @@ export default function DatabaseChooser({ workbench, onOpened, previewMode }) {
           <Link href="/workspaces">Teams & invitations</Link>
           <Link href="/history">History</Link>
           <Link href="/account">Account</Link>
-          {import.meta.env.DEV && !previewMode && (
+          {(import.meta.env.DEV || user.developer_observability) && !previewMode && (
             <Link href="/developer/observability">Developer observability</Link>
           )}
           <button

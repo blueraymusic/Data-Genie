@@ -4,6 +4,7 @@ import { ThemeToggle } from '../components/PublicHeader';
 import { ThemeProvider } from '../context/ThemeContext';
 import { Router } from '../lib/router';
 import { ObservabilityDashboard } from './ObservabilityDashboard';
+import { sampleEvents } from './sampleEvents';
 import '../styles/fonts.css';
 import '../styles/design.css';
 import '../styles/base.css';
@@ -30,7 +31,7 @@ if (import.meta.env.DEV) {
               </div>
             </header>
             <main className="content personal-content" id="observabilityContent" tabIndex={-1}>
-              <ObservabilityDashboard />
+              <ObservabilityDashboard events={sampleEvents} />
             </main>
           </div>
         </div>

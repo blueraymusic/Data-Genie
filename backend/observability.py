@@ -3,22 +3,42 @@
 from datetime import datetime
 import time
 
-from . import settings
+from . import cloud_state, settings
 
 
 def local_enabled():
     return not settings.public_url() and settings.value("GENIE_CLOUD_STATE") != "azure_sql"
 
 
+def hosted_enabled():
+    return settings.hosted_feature("GENIE_HOSTED_OBSERVABILITY")
+
+
+def enabled():
+    return local_enabled() or hosted_enabled()
+
+
+def can_record():
+    return local_enabled() or (hosted_enabled() and cloud_state.can_record_optional_state())
+
+
 def record(connection, workspace_id, key, source, event, resource, outcome, *, at=None, latency=None):
-    if not local_enabled():
+    local = local_enabled()
+    if not local and not (hosted_enabled() and cloud_state.can_record_optional_state()):
         return
     now = int(time.time() * 1000) if at is None else at
     connection.execute("""
         INSERT INTO workspace_events(workspace_id,event_key,occurred_at,source,event,resource,outcome,latency)
         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(workspace_id,event_key) DO NOTHING
     """, (workspace_id, key, now, source, event, resource, outcome, latency))
-    # Keep the feed and retention work bounded per workspace.
+    if not local:
+        # Reserve a fixed amount of the hosted snapshot across every workspace.
+        connection.execute("""
+            DELETE FROM workspace_events WHERE event_id <= (
+                SELECT event_id FROM workspace_events ORDER BY event_id DESC LIMIT 1 OFFSET 1000
+            )
+        """)
+        return
     connection.execute("""
         DELETE FROM workspace_events WHERE event_id IN (
             SELECT event_id FROM workspace_events WHERE workspace_id=?
@@ -28,7 +48,7 @@ def record(connection, workspace_id, key, source, event, resource, outcome, *, a
 
 
 def command_event(connection, command, event, outcome, when=None, *, original=None):
-    if not local_enabled():
+    if not can_record():
         return
     scope = connection.execute("""
         SELECT wd.workspace_id,d.database_id,d.connection_id FROM sessions s
@@ -52,7 +72,7 @@ def command_event(connection, command, event, outcome, when=None, *, original=No
 
 
 def recovery_failure(repository, command):
-    if local_enabled():
+    if can_record():
         with repository._connection(write=True) as connection:
             command_event(connection, command, "PostgreSQL recovery", "Unresolved")
 
@@ -61,8 +81,8 @@ def workspace_feed(repository, account_id, workspace_id):
     from .reports import REPORT_PRESENCE_SECONDS
     from .workspaces import WorkspaceStore
 
-    if not local_enabled():
-        raise PermissionError("Developer observability is available on local installations.")
+    if not enabled():
+        raise PermissionError("Developer observability is disabled for this installation.")
     now = int(time.time() * 1000)
     with repository._connection() as connection:
         WorkspaceStore._membership(connection, account_id, workspace_id, owner=True)
