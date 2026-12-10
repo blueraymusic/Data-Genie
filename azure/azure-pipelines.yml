@@ -39,8 +39,10 @@ stages:
               npm test
               npm run build
               python -B -m unittest
-              python scripts/package_cloud.py --output "$(Build.ArtifactStagingDirectory)/data-genie.zip"
-              cp scripts/configure_cloud_firewall.py scripts/verify_cloud.py "$(Build.ArtifactStagingDirectory)/"
+              release_id=$(python -c 'import uuid; print(uuid.uuid4().hex)')
+              python scripts/package_cloud.py --output "$(Build.ArtifactStagingDirectory)/data-genie.zip" --release-id "$release_id"
+              printf '%s\n' "$release_id" > "$(Build.ArtifactStagingDirectory)/release-id.txt"
+              cp scripts/configure_cloud_firewall.py scripts/verify_cloud.py scripts/deploy_cloud.sh "$(Build.ArtifactStagingDirectory)/"
               git rev-parse HEAD > "$(Build.ArtifactStagingDirectory)/commit.txt"
             workingDirectory: $(Build.SourcesDirectory)/source
             displayName: Test and build the application
@@ -64,15 +66,7 @@ stages:
                     azureSubscription: ${{ parameters.azureServiceConnection }}
                     scriptType: bash
                     scriptLocation: inlineScript
-                    inlineScript: |
-                      set -eu
-                      python3 "$(Pipeline.Workspace)/application/configure_cloud_firewall.py" --check
-                      # Wait for publishing, then verify the canonical origin ourselves.
-                      # Azure's Linux startup tracker can keep polling after a healthy deploy.
-                      az webapp deploy --resource-group "$GENIE_RESOURCE_GROUP" --name "$GENIE_APP_NAME" --src-path "$(Pipeline.Workspace)/application/data-genie.zip" --type zip --clean true --restart true --track-status false --timeout 600000 --only-show-errors
-                      hostname=$(az webapp show --resource-group "$GENIE_RESOURCE_GROUP" --name "$GENIE_APP_NAME" --query defaultHostName --output tsv)
-                      origin=$(az webapp config appsettings list --resource-group "$GENIE_RESOURCE_GROUP" --name "$GENIE_APP_NAME" --query "[?name=='GENIE_PUBLIC_URL'].value | [0]" --output tsv)
-                      python3 "$(Pipeline.Workspace)/application/verify_cloud.py" "${origin:-https://$hostname}"
+                    inlineScript: bash "$(Pipeline.Workspace)/application/deploy_cloud.sh" "$(Pipeline.Workspace)/application"
                   env:
                     GENIE_RESOURCE_GROUP: ${{ parameters.resourceGroup }}
                     GENIE_APP_NAME: ${{ parameters.appName }}

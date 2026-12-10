@@ -9,6 +9,8 @@ from scripts import verify_cloud
 
 
 ORIGIN = "https://genie.example.test"
+RELEASE_ID = "abcdef0123456789" * 2
+RELEASE_PATH = f"/assets/release-{RELEASE_ID}.js"
 CSP = "default-src 'none'; script-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'"
 
 
@@ -56,6 +58,32 @@ class DeploymentVerificationTests(unittest.TestCase):
         self.assertEqual({call.args[0] for call in request.call_args_list},
                          {ORIGIN + path for path in self.resources()})
         self.assertIn("frontend assets, liveness and cloud-backed session", output.getvalue())
+
+    def test_waits_for_the_expected_release_before_checking_the_live_session(self):
+        resources = self.resources()
+        fetch = self.fetch(resources)
+
+        def after_publication(url, **kwargs):
+            if url == ORIGIN + RELEASE_PATH and RELEASE_PATH not in resources:
+                resources[RELEASE_PATH] = (f"/* Data Genie release {RELEASE_ID} */\n".encode(), "text/javascript")
+                raise HTTPError(url, 404, "Previous build still active", {}, None)
+            return fetch(url, **kwargs)
+
+        with patch.object(verify_cloud, "urlopen", side_effect=after_publication) as request, \
+                patch.object(verify_cloud.time, "sleep") as sleep, patch("sys.stdout", new_callable=StringIO):
+            verify_cloud.main(ORIGIN, RELEASE_ID)
+        self.assertEqual([call.args[0] for call in request.call_args_list[:2]], [ORIGIN + RELEASE_PATH] * 2)
+        sleep.assert_called_once_with(10)
+        self.assertIn(ORIGIN + "/api/auth/session", [call.args[0] for call in request.call_args_list])
+
+    def test_rejects_the_wrong_marker_even_when_the_older_site_is_healthy(self):
+        resources = self.resources()
+        resources[RELEASE_PATH] = (b"/* old release */\n", "application/javascript")
+        with patch.object(verify_cloud, "urlopen", side_effect=self.fetch(resources)) as request, \
+                patch.object(verify_cloud.time, "monotonic", side_effect=[0, 601]), \
+                self.assertRaisesRegex(SystemExit, "Deployment verification failed"):
+            verify_cloud.main(ORIGIN, RELEASE_ID)
+        self.assertEqual([call.args[0] for call in request.call_args_list], [ORIGIN + RELEASE_PATH])
 
     def test_missing_script_fails_before_waking_sql(self):
         resources = self.resources()

@@ -147,7 +147,7 @@ The deployment pipeline verifies the configured public origin, including fronten
 python scripts/verify_cloud.py https://data-genie.space
 ```
 
-Finish Terraform applies and app-setting or logging changes before starting a code deployment. Those changes can restart Azure's containers and interrupt the remote build. The pipeline waits for publishing with a ten-minute timeout, then uses the public-origin checks above instead of Azure CLI's Linux startup tracker, which can continue polling after the app is already healthy.
+Finish Terraform applies and app-setting or logging changes before starting a code deployment. Those changes can restart Azure's containers and interrupt the remote build. The pipeline submits the ZIP asynchronously and waits for its unique release marker at the public origin before running the health checks. If submission returns HTTP 504, it checks for the same release without uploading the ZIP again. A healthy previous build cannot satisfy the release check.
 
 ## Authentication limits and proxy verification
 

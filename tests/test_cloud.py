@@ -673,10 +673,13 @@ class HostingTests(unittest.TestCase):
 
     def test_deployment_bundle_excludes_local_credentials_and_databases(self):
         with tempfile.TemporaryDirectory(prefix="genie-package-test-") as temporary:
-            archive = package(Path(temporary)/"app.zip")
+            release_id = "f2" * 16
+            archive = package(Path(temporary)/"app.zip", release_id=release_id)
             with zipfile.ZipFile(archive) as bundle:
                 names = bundle.namelist()
                 self.assertIn("backend/wsgi.py", names)
+                self.assertEqual(bundle.read(f"frontend/dist/assets/release-{release_id}.js"),
+                                 f"/* Data Genie release {release_id} */\n".encode())
                 self.assertIn("backend/requirements-reports.txt", names)
                 self.assertIn("backend/assets/certificates/supabase-prod-ca-2021.crt", names)
                 for font in ('NotoSans-Regular.ttf', 'NotoSans-Bold.ttf', 'NotoSansSymbols2-Regular.ttf',

@@ -1,6 +1,7 @@
 """Check HTTPS, frontend assets, and the durable backend after deployment."""
+import argparse
 import json
-import sys
+import re
 import time
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
@@ -74,22 +75,42 @@ def check_deployment(origin):
         raise ValueError("Unexpected anonymous session response.")
 
 
-def main(origin):
+def check_release(origin, release_id):
+    marker = read_response(f"{origin}/assets/release-{release_id}.js", 15,
+                           {"text/javascript", "application/javascript"})
+    if marker != f"/* Data Genie release {release_id} */\n".encode():
+        raise ValueError("The live site is serving a different release.")
+
+
+def main(origin, release_id=None):
     url = urlsplit(origin)
     if (url.scheme != "https" or not url.hostname or url.username or url.password
             or url.path not in {"", "/"} or url.query or url.fragment):
         raise SystemExit("Use the application's HTTPS origin.")
     origin = origin.rstrip("/")
-    for attempt in range(12):
+    if release_id is not None and not re.fullmatch(r"[0-9a-f]{32}", release_id):
+        raise SystemExit("Use a 32-character hexadecimal release ID.")
+    deadline = time.monotonic() + (600 if release_id else 120)
+    while True:
         try:
+            if release_id:
+                check_release(origin, release_id)
             check_deployment(origin)
             print("HTTPS frontend assets, liveness and cloud-backed session endpoint verified with CSP:", origin)
+            if release_id:
+                print("Live release ID verified:", release_id)
             return
-        except Exception:
-            if attempt == 11:
-                raise SystemExit("Deployment verification failed. Check App Service logs and cloud storage availability.") from None
-            time.sleep(10)
+        except (ValueError, OSError) as error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                detail = f"HTTP {error.code}" if hasattr(error, "code") else type(error).__name__
+                raise SystemExit(f"Deployment verification failed ({detail}). Check App Service deployment and startup logs.") from None
+            time.sleep(min(10, remaining))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("origin")
+    parser.add_argument("--release-id")
+    args = parser.parse_args()
+    main(args.origin, args.release_id)
