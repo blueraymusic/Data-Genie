@@ -186,8 +186,7 @@ def remove_database(repository, account_id, database_id, confirmation):
             connection.execute('CREATE TEMP TABLE removed_requests AS SELECT request_id FROM requests WHERE session_id IN (SELECT session_id FROM removed_sessions)')
             connection.execute('CREATE TEMP TABLE removed_commands AS SELECT command_id FROM sql_commands WHERE request_id IN (SELECT request_id FROM removed_requests)')
             connection.execute('CREATE TEMP TABLE removed_tables AS SELECT table_id FROM schema_tables WHERE database_id=?', (database_id,))
-            for table in ('results', 'ddl_commands', 'dml_commands', 'select_commands'):
-                connection.execute(f'DELETE FROM {table} WHERE command_id IN (SELECT command_id FROM removed_commands)')
+            connection.execute('DELETE FROM results WHERE command_id IN (SELECT command_id FROM removed_commands)')
             connection.execute('DELETE FROM command_targets WHERE command_id IN (SELECT command_id FROM removed_commands) OR table_id IN (SELECT table_id FROM removed_tables)')
             connection.execute('DELETE FROM sql_commands WHERE command_id IN (SELECT command_id FROM removed_commands)')
             connection.execute('DELETE FROM requests WHERE request_id IN (SELECT request_id FROM removed_requests)')

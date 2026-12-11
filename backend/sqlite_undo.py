@@ -152,7 +152,6 @@ def prepare(repository, database, session_id, workspace_id, original_id):
             VALUES(?,?,?,?,'DML','UPDATE',1,?,?)""",
             (request_id, snapshot["statement"], "Restore the previous value in one row.",
              json.dumps({"undo_of": original_id}), secrets.token_urlsafe(32), timestamp)).lastrowid
-        connection.execute("INSERT INTO dml_commands(command_id,dml_operation) VALUES(?,'UPDATE')", (command_id,))
         connection.execute("""INSERT INTO command_targets(command_id,table_name,access_type)
             VALUES(?,?,'write')""", (command_id, snapshot["table"]))
         connection.execute("UPDATE database_undo_snapshots SET undo_command_id=? WHERE command_id=?",

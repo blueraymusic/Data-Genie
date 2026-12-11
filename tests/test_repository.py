@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import Barrier
 import unittest
 
 from backend.repository import Repository, RepositoryError
@@ -73,6 +74,47 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(restored['sql'], command['sql'])
         self.assertEqual(restored['summary'], '')
         self.assertEqual(restored['status'], 'pending')
+
+    def test_command_subtype_migration_preserves_history_across_concurrent_opens(self):
+        session = self.session()
+        request_id = self.repository.create_request(session['session_id'], 'sum sales')
+        aggregate = self.repository.add_command(request_id, 'SELECT SUM(amount) FROM sales',
+                                                'SELECT', False, has_aggregation=True)
+        _, update = self.command(session, 'UPDATE sales SET amount=0', 'DML')
+        self.repository.claim_command(session['session_id'], update['command_id'])
+        update = self.repository.finish_command(update['command_id'], {'changes': 1}, 'message')
+        _, pending = self.command(session, 'UPDATE sales SET amount=1', 'DML', True)
+        _, ddl = self.command(session, 'ALTER TABLE sales ADD COLUMN note TEXT', 'DDL', True)
+        expected = [aggregate, update, pending, ddl]
+
+        with connect(self.repository_path) as connection:
+            connection.executescript("""
+                CREATE TABLE ddl_commands (command_id INTEGER PRIMARY KEY REFERENCES sql_commands(command_id),
+                    ddl_operation TEXT NOT NULL);
+                CREATE TABLE dml_commands (command_id INTEGER PRIMARY KEY REFERENCES sql_commands(command_id),
+                    dml_operation TEXT NOT NULL, rows_affected INTEGER);
+                CREATE TABLE select_commands (command_id INTEGER PRIMARY KEY REFERENCES sql_commands(command_id),
+                    has_aggregation INTEGER NOT NULL CHECK(has_aggregation IN (0,1)));
+                INSERT INTO ddl_commands SELECT command_id,operation FROM sql_commands WHERE kind='DDL';
+                INSERT INTO dml_commands SELECT command_id,operation,rows_affected FROM sql_commands WHERE kind='DML';
+                INSERT INTO select_commands SELECT command_id,has_aggregation FROM sql_commands WHERE kind='SELECT';
+                ALTER TABLE sql_commands DROP COLUMN rows_affected;
+                ALTER TABLE sql_commands DROP COLUMN has_aggregation;
+            """)
+
+        starting = Barrier(2, timeout=5)
+
+        def read_history(_):
+            repository = Repository(self.repository_path)
+            starting.wait()
+            return [repository.get_command(command['command_id']) for command in expected]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(list(pool.map(read_history, range(2))), [expected, expected])
+        with connect(self.repository_path) as connection:
+            self.assertEqual(connection.execute("""SELECT name FROM sqlite_master
+                WHERE type='table' AND name IN ('ddl_commands','dml_commands','select_commands')""").fetchall(), [])
+            self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
 
     def test_legacy_requests_survive_clarification_metadata_migration(self):
         session = self.session()
@@ -348,7 +390,7 @@ class RepositoryTests(unittest.TestCase):
         self.command(other)
         self.assertEqual(executed, self.repository.history_revision(session_id))
 
-    def test_subclasses_and_target_validation_are_transactional(self):
+    def test_command_kind_and_target_validation_are_transactional(self):
         session = self.session()
         request_id = self.repository.create_request(session["session_id"], "show sales")
         with self.assertRaises(RepositoryError):
@@ -362,10 +404,8 @@ class RepositoryTests(unittest.TestCase):
         with connect(self.repository_path) as connection:
             connection.execute("PRAGMA foreign_keys=ON")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(connection.execute("SELECT count(*) FROM select_commands").fetchone()[0], 1)
-            self.assertEqual(connection.execute("SELECT count(*) FROM ddl_commands").fetchone()[0], 0)
             with self.assertRaises(sqlite3.IntegrityError):
-                connection.execute("INSERT INTO ddl_commands VALUES(?, 'DROP')", (command["command_id"],))
+                connection.execute("UPDATE sql_commands SET rows_affected=1 WHERE command_id=?", (command["command_id"],))
 
 
 if __name__ == "__main__":

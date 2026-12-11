@@ -122,8 +122,7 @@ class AccountDeletion:
                 # Private drafts in an archived owned workspace have no remaining
                 # author/owner login. Do not expose them to other members.
                 connection.execute('DELETE FROM workspace_reports WHERE published=0 AND author_id=? AND workspace_id IN (SELECT workspace_id FROM delete_workspaces)', (tombstone,))
-                for table in ('results', 'ddl_commands', 'dml_commands', 'select_commands'):
-                    connection.execute(f'DELETE FROM {table} WHERE command_id IN (SELECT command_id FROM delete_commands)')
+                connection.execute('DELETE FROM results WHERE command_id IN (SELECT command_id FROM delete_commands)')
                 connection.execute('DELETE FROM command_targets WHERE command_id IN (SELECT command_id FROM delete_commands) OR table_id IN (SELECT table_id FROM delete_tables)')
                 connection.execute('DELETE FROM sql_commands WHERE command_id IN (SELECT command_id FROM delete_commands)')
                 connection.execute('DELETE FROM requests WHERE request_id IN (SELECT request_id FROM delete_requests)')

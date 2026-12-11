@@ -389,20 +389,9 @@ CREATE TABLE IF NOT EXISTS sql_commands (
     error TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
-    completed_at TEXT
-);
-CREATE TABLE IF NOT EXISTS ddl_commands (
-    command_id INTEGER PRIMARY KEY REFERENCES sql_commands(command_id),
-    ddl_operation TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS dml_commands (
-    command_id INTEGER PRIMARY KEY REFERENCES sql_commands(command_id),
-    dml_operation TEXT NOT NULL,
-    rows_affected INTEGER
-);
-CREATE TABLE IF NOT EXISTS select_commands (
-    command_id INTEGER PRIMARY KEY REFERENCES sql_commands(command_id),
-    has_aggregation INTEGER NOT NULL CHECK(has_aggregation IN (0,1))
+    completed_at TEXT,
+    rows_affected INTEGER CHECK(kind='DML' OR rows_affected IS NULL),
+    has_aggregation INTEGER NOT NULL DEFAULT 0 CHECK(has_aggregation IN (0,1) AND (kind='SELECT' OR has_aggregation=0))
 );
 CREATE TABLE IF NOT EXISTS command_targets (
     command_id INTEGER NOT NULL REFERENCES sql_commands(command_id),
@@ -447,15 +436,6 @@ CREATE TABLE IF NOT EXISTS database_undo_snapshots (
 );
 CREATE INDEX IF NOT EXISTS requests_session ON requests(session_id,request_id);
 CREATE INDEX IF NOT EXISTS commands_request ON sql_commands(request_id,command_id);
-CREATE TRIGGER IF NOT EXISTS ddl_kind BEFORE INSERT ON ddl_commands
-WHEN (SELECT kind FROM sql_commands WHERE command_id=NEW.command_id) != 'DDL'
-BEGIN SELECT RAISE(ABORT,'DDL subtype mismatch'); END;
-CREATE TRIGGER IF NOT EXISTS dml_kind BEFORE INSERT ON dml_commands
-WHEN (SELECT kind FROM sql_commands WHERE command_id=NEW.command_id) != 'DML'
-BEGIN SELECT RAISE(ABORT,'DML subtype mismatch'); END;
-CREATE TRIGGER IF NOT EXISTS select_kind BEFORE INSERT ON select_commands
-WHEN (SELECT kind FROM sql_commands WHERE command_id=NEW.command_id) != 'SELECT'
-BEGIN SELECT RAISE(ABORT,'SELECT subtype mismatch'); END;
 """
 
 
@@ -591,10 +571,31 @@ class Repository:
                     connection.execute("ALTER TABLE sessions ADD COLUMN account_id INTEGER REFERENCES accounts(account_id)")
                 if "conversation_after" not in {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}:
                     connection.execute("ALTER TABLE sessions ADD COLUMN conversation_after INTEGER NOT NULL DEFAULT 0")
-                if "summary" not in {row[1] for row in connection.execute("PRAGMA table_info(sql_commands)")}:
+                command_columns = {row[1] for row in connection.execute("PRAGMA table_info(sql_commands)")}
+                if "summary" not in command_columns:
                     connection.execute("ALTER TABLE sql_commands ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
-                if "presentation_json" not in {row[1] for row in connection.execute("PRAGMA table_info(sql_commands)")}:
+                if "presentation_json" not in command_columns:
                     connection.execute("ALTER TABLE sql_commands ADD COLUMN presentation_json TEXT")
+                if "rows_affected" not in command_columns:
+                    connection.execute("""ALTER TABLE sql_commands ADD COLUMN rows_affected INTEGER
+                        CHECK(kind='DML' OR rows_affected IS NULL)""")
+                if "has_aggregation" not in command_columns:
+                    connection.execute("""ALTER TABLE sql_commands ADD COLUMN has_aggregation INTEGER NOT NULL DEFAULT 0
+                        CHECK(has_aggregation IN (0,1) AND (kind='SELECT' OR has_aggregation=0))""")
+                # Copy the two subtype-only fields before removing the old tables.
+                legacy_tables = {row[0] for row in connection.execute("""SELECT name FROM sqlite_master
+                    WHERE type='table' AND name IN ('ddl_commands','dml_commands','select_commands')""")}
+                if "dml_commands" in legacy_tables:
+                    connection.execute("""UPDATE sql_commands SET rows_affected=(SELECT d.rows_affected
+                        FROM dml_commands d WHERE d.command_id=sql_commands.command_id)
+                        WHERE kind='DML' AND command_id IN (SELECT command_id FROM dml_commands)""")
+                if "select_commands" in legacy_tables:
+                    connection.execute("""UPDATE sql_commands SET has_aggregation=(SELECT s.has_aggregation
+                        FROM select_commands s WHERE s.command_id=sql_commands.command_id)
+                        WHERE kind='SELECT' AND command_id IN (SELECT command_id FROM select_commands)""")
+                connection.execute("DROP TABLE IF EXISTS ddl_commands")
+                connection.execute("DROP TABLE IF EXISTS dml_commands")
+                connection.execute("DROP TABLE IF EXISTS select_commands")
                 if "clarification_json" not in {row[1] for row in connection.execute("PRAGMA table_info(requests)")}:
                     connection.execute("ALTER TABLE requests ADD COLUMN clarification_json TEXT")
                 if "connection_id" not in {row[1] for row in connection.execute("PRAGMA table_info(databases)")}:
@@ -973,16 +974,10 @@ class Repository:
                 for event in [_table_lifecycle(item["sql_text"])] if event]
             current_lifecycle = _table_lifecycle(sql)
             command_id = connection.execute("""
-                INSERT INTO sql_commands(request_id,sql_text,summary,presentation_json,kind,operation,requires_confirmation,confirmation_token,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?)
+                INSERT INTO sql_commands(request_id,sql_text,summary,presentation_json,kind,operation,requires_confirmation,confirmation_token,created_at,has_aggregation)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
             """, (request_id, sql, str(summary or "")[:500], json.dumps(presentation, ensure_ascii=False, allow_nan=False) if presentation else None,
-                  kind, operation, int(requires_confirmation), token, _now())).lastrowid
-            if kind == "DDL":
-                connection.execute("INSERT INTO ddl_commands VALUES(?,?)", (command_id, operation))
-            elif kind == "DML":
-                connection.execute("INSERT INTO dml_commands(command_id,dml_operation) VALUES(?,?)", (command_id, operation))
-            else:
-                connection.execute("INSERT INTO select_commands VALUES(?,?)", (command_id, int(bool(has_aggregation))))
+                  kind, operation, int(requires_confirmation), token, _now(), int(kind == "SELECT" and bool(has_aggregation)))).lastrowid
             for target in targets:
                 name = str(target.get("table_name", target.get("name", ""))).strip()
                 access = str(target.get("access_type", "read" if kind == "SELECT" else "define" if kind == "DDL" else "write")).lower()
@@ -1016,16 +1011,17 @@ class Repository:
         result.update({key: presentation[key] for key in ("visualization", "chart", "undo_of") if key in presentation})
         result["sql"] = result.pop("sql_text")
         result["requires_confirmation"] = bool(result["requires_confirmation"])
+        rows_affected = result.pop("rows_affected")
+        has_aggregation = result.pop("has_aggregation")
+        if result["kind"] == "SELECT":
+            result["has_aggregation"] = bool(has_aggregation)
+        elif result["kind"] == "DML":
+            result["rows_affected"] = rows_affected
         result["targets"] = [dict(target) for target in connection.execute("SELECT table_id,table_name,access_type FROM command_targets WHERE command_id=? ORDER BY table_name,access_type", (command_id,))]
         stored = connection.execute("SELECT * FROM results WHERE command_id=?", (command_id,)).fetchone()
         result["result"] = None
         if stored:
             result["result"] = {"result_id": stored["result_id"], "created_at": stored["created_at"], "result_type": stored["result_type"], "output_text": stored["output_text"], "payload": json.loads(stored["payload_json"])}
-        if result["kind"] == "SELECT":
-            subtype = connection.execute("SELECT has_aggregation FROM select_commands WHERE command_id=?", (command_id,)).fetchone()
-            result["has_aggregation"] = bool(subtype[0])
-        elif result["kind"] == "DML":
-            result["rows_affected"] = connection.execute("SELECT rows_affected FROM dml_commands WHERE command_id=?", (command_id,)).fetchone()[0]
         return result
 
     def get_command(self, command_id, session_id=None):
@@ -1169,11 +1165,12 @@ class Repository:
                 ) WHERE command_id=? AND table_id IS NULL
             """, (session["database_id"], command_id))
             connection.execute("INSERT INTO results(command_id,created_at,result_type,output_text,payload_json) VALUES(?,?,?,?,?)", (command_id, _now(), result_type, str(output_text), payload_json))
+            rows_affected = None
             if command["kind"] == "DML":
                 affected = payload.get("changes", payload.get("rows_affected", 0)) if isinstance(payload, dict) else 0
-                connection.execute("UPDATE dml_commands SET rows_affected=? WHERE command_id=?", (int(affected or 0), command_id))
+                rows_affected = int(affected or 0)
             completed_at = _now()
-            connection.execute("UPDATE sql_commands SET status='executed',completed_at=? WHERE command_id=?", (completed_at, command_id))
+            connection.execute("UPDATE sql_commands SET status='executed',completed_at=?,rows_affected=? WHERE command_id=?", (completed_at, rows_affected, command_id))
             from .observability import command_event
             recovered = isinstance(payload, dict) and payload.get("recovered")
             command_event(connection, command, "PostgreSQL recovery" if recovered else "Database execution",
