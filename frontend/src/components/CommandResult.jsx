@@ -185,6 +185,7 @@ export function Confirmation({
   recoveryAction,
 }) {
   const [typed, setTyped] = useState('');
+  const [approvedCascade, setApprovedCascade] = useState(null);
   const operation = operationOf(command),
     target =
       command.preview?.table ||
@@ -193,9 +194,12 @@ export function Confirmation({
       'this table',
     count = command.preview?.affected_rows;
   const blocked = predecessors.some((previous) => previous.status !== 'executed');
+  const cascadeDeletes = command.preview?.cascade_deletes || [];
+  const cascadePreview = JSON.stringify([command.command_id, cascadeDeletes]);
+  const cascadeApproved = approvedCascade === cascadePreview;
   const drop = operation === 'DROP';
   const dropsColumn = operation === 'ALTER' && /\bDROP\s+COLUMN\b/i.test(command.sql || '');
-  const destructive = drop || dropsColumn || operation === 'DELETE';
+  const destructive = drop || dropsColumn || operation === 'DELETE' || cascadeDeletes.length > 0;
   const action =
     {
       DELETE: 'Delete',
@@ -237,6 +241,26 @@ export function Confirmation({
         {destructive ? ' Deleted data cannot be restored here.' : ''}
       </p>
       {command.preview_error && <p className="err">{command.preview_error}</p>}
+      {cascadeDeletes.length > 0 && (
+        <div>
+          <b>This change will also delete related rows.</b>
+          <ul>
+            {cascadeDeletes.map(({ table, rows }) => (
+              <li key={table}>
+                {rows} {rows === 1 ? 'row' : 'rows'} from {table}
+              </li>
+            ))}
+          </ul>
+          <label>
+            <input
+              type="checkbox"
+              checked={cascadeApproved}
+              onChange={(event) => setApprovedCascade(event.target.checked ? cascadePreview : null)}
+            />{' '}
+            I approve the cascading deletes
+          </label>
+        </div>
+      )}
       {drop && (
         <label className="drop-label">
           Type {target} to confirm
@@ -264,9 +288,14 @@ export function Confirmation({
             busy ||
             blocked ||
             Boolean(command.preview_error) ||
+            (cascadeDeletes.length > 0 && !cascadeApproved) ||
             (drop && typed !== target)
           }
-          onClick={() => onDecide(command, false)}
+          onClick={() =>
+            cascadeDeletes.length
+              ? onDecide(command, false, false, cascadeApproved)
+              : onDecide(command, false)
+          }
         >
           {busy ? 'Working…' : command.undo_of ? 'Confirm undo' : label}
         </button>

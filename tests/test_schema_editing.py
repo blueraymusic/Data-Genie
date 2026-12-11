@@ -40,6 +40,113 @@ class SchemaEditingHttpTests(HttpHarness, unittest.TestCase):
         self.assertEqual(status, 200, response)
         return {table["name"]: table for table in response["tables"]}
 
+    def relationships(self, delete_action='CASCADE'):
+        with workbench.session_scope(self.session_id), workbench.db() as connection:
+            connection.executescript(f'''
+                CREATE TABLE customers (id INTEGER PRIMARY KEY, payment_id TEXT DEFAULT NULL);
+                CREATE TABLE sales (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id) ON DELETE {delete_action});
+                CREATE TABLE receipts (id INTEGER PRIMARY KEY, sale_id INTEGER REFERENCES sales(id) ON DELETE CASCADE);
+                INSERT INTO customers VALUES (1,'12'),(2,NULL),(3,'-9223372036854775808');
+                INSERT INTO sales VALUES (1,1),(2,2);
+                INSERT INTO receipts VALUES (1,1),(2,1);
+            ''')
+        self.schema()
+
+    def test_type_change_from_ask_preserves_parent_child_rows_and_null(self):
+        self.relationships()
+        for question in ('change the payment_id attribute to an int instead',
+                         'recreate the customers table with payment_id as an integer'):
+            status, result = self.request('POST', '/api/ask', {
+                'question': question, 'interpreter': 'gemini', 'selected_table': 'customers',
+            }, self.session_id)
+            self.assertEqual(status, 200, result)
+            self.assertTrue(result['requires_confirmation'], result)
+            self.assertEqual(result['preview'], {'table': 'customers', 'affected_rows': 2})
+            self.assertEqual(self.schema()['customers']['columns'][-1]['type'], 'TEXT')
+        self.confirm(result)
+        self.assertEqual(self.schema()['customers']['columns'][-1]['type'], 'INTEGER')
+        self.assertEqual(self.query('SELECT payment_id,typeof(payment_id) AS stored FROM customers ORDER BY id')['rows'], [
+            {'payment_id': 12, 'stored': 'integer'}, {'payment_id': None, 'stored': 'null'},
+            {'payment_id': '-9223372036854775808', 'stored': 'integer'},
+        ])
+        self.assertEqual(self.query('SELECT COUNT(*) AS count FROM sales')['rows'], [{'count': 2}])
+        self.assertEqual(self.query('SELECT COUNT(*) AS count FROM receipts')['rows'], [{'count': 2}])
+
+    def test_type_change_refuses_lossy_values_and_dependent_schema_objects(self):
+        self.relationships('NO ACTION')
+        sql = 'ALTER TABLE customers ALTER COLUMN payment_id TYPE INTEGER'
+        for value in ('001', '1.5', '', '9223372036854775808', 'abc', b'1'):
+            with self.subTest(value=value):
+                with workbench.session_scope(self.session_id), workbench.db() as connection:
+                    connection.execute('UPDATE customers SET payment_id=? WHERE id=1', (value,))
+                rejected = self.query(sql)
+                self.assertFalse(rejected['matched'], rejected)
+                self.assertIn('64-bit integer format', rejected['message'])
+        with workbench.session_scope(self.session_id), workbench.db() as connection:
+            connection.execute("UPDATE customers SET payment_id='12' WHERE id=1")
+            connection.execute('CREATE INDEX payment_idx ON customers(payment_id)')
+        self.assertIn('depend on this column', self.query(sql)['message'])
+        with workbench.session_scope(self.session_id), workbench.db() as connection:
+            connection.execute('DROP INDEX payment_idx')
+            connection.execute('CREATE TRIGGER payment_trigger AFTER UPDATE ON customers BEGIN DELETE FROM sales; END')
+        self.assertIn('has triggers', self.query(sql)['message'])
+        self.assertEqual(self.query('SELECT COUNT(*) AS count FROM sales')['rows'], [{'count': 2}])
+        self.assertEqual(self.schema()['customers']['columns'][-1]['type'], 'TEXT')
+
+    def test_cascade_requires_acknowledgement_and_counts_multiple_levels(self):
+        self.relationships()
+        pending = self.query('DELETE FROM customers WHERE id=1')
+        self.assertEqual(pending['preview'], {'table': 'customers', 'affected_rows': 1, 'cascade_deletes': [
+            {'table': 'receipts', 'rows': 2}, {'table': 'sales', 'rows': 1},
+        ]})
+        payload = {key: pending[key] for key in ('command_id', 'confirmation_token')}
+        status, result = self.request('POST', '/api/commands/confirm', payload, self.session_id)
+        self.assertEqual(status, 400, result)
+        self.assertIn('approve the cascading deletes', result['error'])
+        status, history = self.request('GET', f"/api/history?request_id={pending['request_id']}", session_id=self.session_id)
+        self.assertEqual(status, 200, history)
+        self.assertEqual(history['requests'][0]['commands'][0]['preview'], pending['preview'])
+        self.assertEqual(self.query('SELECT COUNT(*) AS count FROM receipts')['rows'], [{'count': 2}])
+        status, result = self.request('POST', '/api/commands/confirm', {**payload, 'acknowledge_cascade': True}, self.session_id)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.query('SELECT id FROM sales')['rows'], [{'id': 2}])
+        self.assertEqual(self.query('SELECT id FROM receipts')['rows'], [])
+
+    def test_drop_replace_and_self_reference_show_cascades(self):
+        self.relationships()
+        for statement, rows in [('DROP TABLE customers', 2), ('INSERT OR REPLACE INTO customers VALUES (1, NULL)', 1)]:
+            with self.subTest(statement=statement):
+                preview = self.query(statement)['preview']
+                self.assertIn({'table': 'sales', 'rows': rows}, preview['cascade_deletes'])
+        with workbench.session_scope(self.session_id), workbench.db() as connection:
+            connection.executescript('''CREATE TABLE folders (id INTEGER PRIMARY KEY,
+                parent INTEGER REFERENCES folders(id) ON DELETE CASCADE);
+                INSERT INTO folders VALUES (1,NULL),(2,1),(3,2);''')
+        self.schema()
+        self.assertEqual(self.query('DELETE FROM folders WHERE id=1')['preview'], {
+            'table': 'folders', 'affected_rows': 1, 'cascade_deletes': [{'table': 'folders', 'rows': 2}],
+        })
+
+    def test_approved_cascade_and_column_conversion_reject_stale_previews(self):
+        self.relationships()
+        cascade = self.query('DELETE FROM customers WHERE id=1')
+        with workbench.session_scope(self.session_id), workbench.db() as connection:
+            connection.execute('INSERT INTO sales VALUES (3,1)')
+        payload = {key: cascade[key] for key in ('command_id', 'confirmation_token')}
+        status, result = self.request('POST', '/api/commands/confirm', {**payload, 'acknowledge_cascade': True}, self.session_id)
+        self.assertEqual(status, 400, result)
+        self.assertIn('changed since this preview', result['error'])
+
+        conversion = self.prepare('ALTER TABLE customers ALTER COLUMN payment_id TYPE INTEGER')
+        with workbench.session_scope(self.session_id), workbench.db() as connection:
+            connection.execute("UPDATE customers SET payment_id='13' WHERE id=1")
+        payload = {key: conversion[key] for key in ('command_id', 'confirmation_token')}
+        status, result = self.request('POST', '/api/commands/confirm', payload, self.session_id)
+        self.assertEqual(status, 400, result)
+        self.assertIn('changed since this preview', result['error'])
+        self.assertEqual(self.schema()['customers']['columns'][-1]['type'], 'TEXT')
+        self.assertEqual(self.query('SELECT COUNT(*) AS count FROM sales')['rows'], [{'count': 3}])
+
     def test_create_quoted_table_waits_for_confirmation_and_refreshes_structure_and_history(self):
         statement = 'CREATE TABLE "Project; ""Notes""" ("entry id" INTEGER PRIMARY KEY, "entry ""text""" TEXT NOT NULL)'
         pending = self.prepare(statement)

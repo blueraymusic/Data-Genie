@@ -1112,6 +1112,37 @@ describe('command safety', () => {
     expect(decide).toHaveBeenCalledWith(command, false);
   });
 
+  it('requires consent for the related deletes shown in the current preview', async () => {
+    const events = userEvent.setup();
+    const decide = vi.fn();
+    const command = {
+      command_id: 28,
+      sql_operation: 'DELETE',
+      preview: {
+        table: 'customers',
+        affected_rows: 1,
+        cascade_deletes: [{ table: 'sales', rows: 2 }],
+      },
+    };
+    const { rerender } = render(<Confirmation command={command} onDecide={decide} />);
+    const confirm = screen.getByRole('button', { name: 'Delete 1 row' });
+    const approve = screen.getByRole('checkbox', { name: 'I approve the cascading deletes' });
+    expect(screen.getByText('2 rows from sales')).toBeTruthy();
+    expect(confirm.disabled).toBe(true);
+    await events.click(approve);
+    expect(confirm.disabled).toBe(false);
+    const updated = {
+      ...command,
+      preview: { ...command.preview, cascade_deletes: [{ table: 'sales', rows: 3 }] },
+    };
+    rerender(<Confirmation command={updated} onDecide={decide} />);
+    expect(approve.checked).toBe(false);
+    expect(confirm.disabled).toBe(true);
+    await events.click(approve);
+    await events.click(confirm);
+    expect(decide).toHaveBeenCalledWith(updated, false, false, true);
+  });
+
   it('shows clarification once without a SQL block or empty result', () => {
     render(
       <Translation

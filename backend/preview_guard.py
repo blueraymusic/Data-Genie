@@ -131,6 +131,7 @@ def verify(expected, actual, targets):
         raise StalePreview("This change has no saved confirmation preview. Prepare the request again before confirming.",
                            reason="preview_missing")
     if (expected.get("dialect") != actual.get("dialect") or expected.get("tables") != actual.get("tables")
+            or ("cascade_deletes" in actual and expected.get("cascade_deletes", []) != actual["cascade_deletes"])
             or not set(names(targets)).issubset(expected.get("tables", {}))):
         raise StalePreview(STALE_MESSAGE)
 

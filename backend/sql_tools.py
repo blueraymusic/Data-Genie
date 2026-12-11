@@ -100,6 +100,7 @@ def statement_details(connection, sql):
     verb = main_verb(sql).upper()
     kind = "SELECT" if verb == "SELECT" else "DDL" if verb in {"CREATE", "ALTER", "DROP"} else "DML"
     found = {}
+    delete_tables = {}
     define_actions = {
         sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_DROP_TABLE,
         sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_DROP_INDEX,
@@ -123,6 +124,8 @@ def statement_details(connection, sql):
         if access and name and not name.startswith("sqlite_") and not name.startswith("pragma_"):
             if name not in found or rank[access] > rank[found[name]]:
                 found[name] = access
+            if action == sqlite3.SQLITE_DELETE:
+                delete_tables[name] = None
         return sqlite3.SQLITE_OK
 
     connection.set_authorizer(authorize)
@@ -136,6 +139,7 @@ def statement_details(connection, sql):
         "operation": verb,
         "has_aggregation": any(word in {"sum", "avg", "count", "min", "max", "total", "group"} for word in words),
         "targets": [{"table_name": name, "access_type": access} for name, access in found.items()],
+        "delete_tables": list(delete_tables),
     }
 
 

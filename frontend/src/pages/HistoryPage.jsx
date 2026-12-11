@@ -317,8 +317,9 @@ export default function HistoryPage({ workbench, onReuse }) {
       events: ['dg-databases-changed'],
     },
   );
-  async function decide(command, decline, reconcile) {
+  async function decide(command, decline, reconcile, acknowledgeCascade) {
     if (reconcile) await workbench.decide(command, false, true);
+    else if (acknowledgeCascade) await workbench.decide(command, decline, false, true);
     else await workbench.decide(command, decline);
     setRevision((value) => value + 1);
   }

@@ -18,6 +18,8 @@ import uuid
 
 from . import keywords
 from . import preview_guard
+from . import sqlite_cascades
+from . import sqlite_column_type
 from . import sqlite_undo
 from . import postgres_execution
 from . import gemini_provider
@@ -314,8 +316,15 @@ def query_rows(sql, params=()):
 
 
 def _authorize_sql(sql):
+    if _connector.get() is None and sqlite_column_type.parse(sql):
+        session_access(get_repository(), _session.get(), 'write')
     return authorize_sql(get_repository(), _session.get(), sql,
                          read_only=bool(_connector.get() and _connector.get().config["read_only"]))
+
+
+def _sqlite_details(connection, sql):
+    conversion = sqlite_column_type.parse(sql)
+    return sqlite_column_type.details(connection, conversion) if conversion else statement_details(connection, sql)
 
 
 def execute_sql(sql, operation, expected_guard=None, execution=None, snapshot_command_id=None):
@@ -327,25 +336,37 @@ def execute_sql(sql, operation, expected_guard=None, execution=None, snapshot_co
                 **({"expected_guard": expected_guard} if expected_guard is not None else {}),
                 **({"execution": execution} if execution is not None else {}))
         with db(readonly=(operation == "read")) as connection:
+            conversion = sqlite_column_type.parse(sql)
+            if conversion and expected_guard is None:
+                raise ValueError('Prepare and confirm this column conversion before running it.')
             if operation == "write" and expected_guard is not None:
                 connection.execute("BEGIN IMMEDIATE")
-            details = statement_details(connection, sql)
+            details = _sqlite_details(connection, sql)
+            cascade_tables = sqlite_cascades.targets(connection, details) if operation == 'write' else []
             if operation == "write" and expected_guard is not None:
-                if access and access["role"] != "owner":
+                if not conversion and access and access["role"] != "owner":
                     with sqlite_permissions(connection, access, sql):
                         connection.execute("EXPLAIN " + sql).fetchall()
                 guard_targets = [{"table_name": name} for name in expected_guard.get("tables", {})]
                 actual = preview_guard.sqlite_snapshot(connection, guard_targets)
                 preview_guard.verify(expected_guard, actual, details["targets"])
+                if cascade_tables and 'cascade_deletes' not in expected_guard:
+                    raise preview_guard.StalePreview('Prepare this change again to review its possible cascading deletes.')
+            elif cascade_tables:
+                raise ValueError('Prepare and confirm this change before running it.')
             snapshot = None
             if (snapshot_command_id is not None and details["operation"] == "UPDATE" and
                     sqlite_undo.permitted(access, _path(), (DATABASE_DIRECTORY, UPLOAD_DIRECTORY))):
                 snapshot = sqlite_undo.capture(connection, sql)
-            with sqlite_permissions(connection, access, sql):
-                if operation == "read":
-                    _protect_readonly(connection)
-                result = execute(connection, sql, operation, commit=expected_guard is None)
+            with sqlite_cascades.track(connection, cascade_tables) as counts:
+                with sqlite_permissions(connection, access, sql):
+                    if operation == "read":
+                        _protect_readonly(connection)
+                    result = (sqlite_column_type.execute(connection, sql, conversion) if conversion else
+                              execute(connection, sql, operation, commit=expected_guard is None))
             if operation == "write" and expected_guard is not None:
+                if sqlite_cascades.affected(connection, details, counts) != expected_guard.get('cascade_deletes', []):
+                    raise preview_guard.StalePreview('The cascading deletes changed since the preview. Prepare the request again.')
                 result["_guard_after"] = preview_guard.sqlite_snapshot(connection, guard_targets)
                 if snapshot and result["changes"] == 1:
                     sqlite_undo.save(get_repository(), snapshot_command_id, access["workspace_id"], snapshot,
@@ -674,11 +695,12 @@ def _display(command, visualization=None):
             "answer": command.get("summary") or f"{command['operation'].title()} command.", "rows": [], "changes": 0, "targets": command.get("targets", [])}
 
 
-def _run_command(session_id, command_id, token=None, summary=None, visualization=None, chart=None):
+def _run_command(session_id, command_id, token=None, summary=None, visualization=None, chart=None, *, acknowledge_cascade=False):
     with AUTHORIZATION_LOCK:
         command = get_repository().get_command(command_id, session_id)
         _authorize_sql(command["sql"])
-        return _run_authorized_command(session_id, command_id, token, summary, visualization, chart)
+        return _run_authorized_command(session_id, command_id, token, summary, visualization, chart,
+                                       acknowledge_cascade=acknowledge_cascade)
 
 
 def _reconcile_postgres(repository, command, token, connector, execution):
@@ -722,7 +744,7 @@ def _reconcile_postgres(repository, command, token, connector, execution):
 
 
 def _run_authorized_command(session_id, command_id, token=None, summary=None, visualization=None, chart=None,
-                            reconcile_only=False):
+                            reconcile_only=False, acknowledge_cascade=False):
     repository = get_repository()
     command = repository.get_command(command_id, session_id)
     if command.get("undo_of") and not reconcile_only:
@@ -740,6 +762,10 @@ def _run_authorized_command(session_id, command_id, token=None, summary=None, vi
     earlier = [item for item in repository.get_request(command["request_id"])["commands"] if item["command_id"] < command_id]
     if any(item["status"] != "executed" for item in earlier):
         raise ValueError("Run the earlier commands in this request first. A declined or failed step prevents later execution.")
+    expected = (preview_guard.load(repository, command_id) or {}) if command['kind'] != 'SELECT' else None
+    if expected and expected.get('cascade_deletes') and acknowledge_cascade is not True:
+        repository._verify_token(command, token)
+        raise ValueError('Review and approve the cascading deletes before running this command.')
     if execution is not None:
         if command["status"] != "pending":
             raise RepositoryError("This command has already been handled.")
@@ -755,7 +781,6 @@ def _run_authorized_command(session_id, command_id, token=None, summary=None, vi
     if summary:
         response["answer"] = summary
     try:
-        expected = (preview_guard.load(repository, command_id) or {}) if response["operation"] == "write" else None
         options = {"execution": execution} if execution is not None else {}
         if execution is None and expected is not None and sqlite_undo.can_capture():
             options["snapshot_command_id"] = command_id
@@ -837,7 +862,7 @@ def _prepare_plans(source_plans):
                 sql, operation = validate_sql(plan["sql"])
                 _authorize_sql(sql)
                 with db() as connection:
-                    details = statement_details(connection, sql)
+                    details = _sqlite_details(connection, sql)
                     if operation == "read" and not details["targets"]:
                         message = (
                             "This database has no tables yet. Create a table or connect a database before asking about its data."
@@ -847,8 +872,7 @@ def _prepare_plans(source_plans):
                         raise RequestClarification(message)
                     # This checks SQLite CHECK/UNIQUE/NOT NULL/FK constraints before confirmation.
                     if operation == "write":
-                        guard = preview_guard.sqlite_snapshot(connection, details["targets"])
-                        plan = {**plan, "preview_guard": guard, "preview": _preview_write(connection, sql, details)}
+                        plan = {**plan, **_prepare_sqlite_write(connection, sql, details)}
                 prepared.append({**plan, **details, "sql": sql, "access": operation})
     return prepared
 
@@ -870,24 +894,39 @@ def _prepare(text, raw_sql):
                 sql, operation = validate_sql(plan["sql"])
                 _authorize_sql(sql)
                 with db() as connection:
-                    details = statement_details(connection, sql)
+                    details = _sqlite_details(connection, sql)
                     if operation == "write":
-                        guard = preview_guard.sqlite_snapshot(connection, details["targets"])
-                        plan = {**plan, "preview_guard": guard, "preview": _preview_write(connection, sql, details)}
+                        plan = {**plan, **_prepare_sqlite_write(connection, sql, details)}
                 prepared.append({**plan, **details, "sql": sql, "access": operation})
     return prepared
 
 
-def _preview_write(connection, sql, details):
+def _prepare_sqlite_write(connection, sql, details):
+    guard = preview_guard.sqlite_snapshot(connection, details['targets'])
     targets = details.get("targets", [])
     target = next((item["table_name"] for item in targets if item["access_type"] in {"write", "define"}), None)
     count = None
     if details["operation"] == "DROP" and target:
         count = connection.execute("SELECT COUNT(*) FROM " + quote_identifier(target)).fetchone()[0]
     access = _authorize_sql(sql)
-    with sqlite_permissions(connection, access, sql):
-        result = execute(connection, sql, "write")
-    return {"table": target, "affected_rows": count if count is not None else result["changes"]}
+    conversion = sqlite_column_type.parse(sql)
+    cascade_tables = sqlite_cascades.targets(connection, details)
+    with sqlite_cascades.track(connection, cascade_tables) as counts:
+        with sqlite_permissions(connection, access, sql):
+            if conversion:
+                connection.execute('BEGIN IMMEDIATE')
+                result = sqlite_column_type.execute(connection, sql, conversion)
+                connection.commit()
+            else:
+                result = execute(connection, sql, "write")
+    cascade = sqlite_cascades.affected(connection, details, counts)
+    guard['cascade_deletes'] = cascade
+    if details['operation'] == 'DELETE':
+        count = connection.execute('SELECT changes()').fetchone()[0]
+    preview = {'table': target, 'affected_rows': count if count is not None else result['changes']}
+    if cascade:
+        preview['cascade_deletes'] = cascade
+    return {'preview_guard': guard, 'preview': preview}
 
 
 def submit_request(session_id, text, raw_sql=False, interpreter="keywords", selected_table=None, attachments=None):
@@ -924,6 +963,9 @@ def submit_request(session_id, text, raw_sql=False, interpreter="keywords", sele
                 tables = visible_tables()
                 selected_table = keywords.resolve_table(str(selected_table), tables) if selected_table else None
                 context_plan = contextual_read(text, tables, table_schema, selected_table) if not files else None
+                if not context_plan and not files and _connector.get() is None:
+                    previous = conversation_context(conversation) or {}
+                    context_plan = sqlite_column_type.request_plan(text, tables, selected_table, previous.get('tables', []))
                 if not context_plan and interpreter == "keywords":
                     context_plan = followup_plan(text, conversation, selected_table, _query_columns)
             if context_plan:
@@ -1042,12 +1084,13 @@ def reset_conversation(session_id):
         return {"session_id": session_id, "conversation_after": boundary}
 
 
-def confirm_command(session_id, command_id, confirmation_token):
+def confirm_command(session_id, command_id, confirmation_token, *, acknowledge_cascade=False):
     with session_scope(session_id), _lock(_path()):
         # Recheck after the lock, so an ended session cannot execute a pending write.
         get_repository().get_session(session_id, active_only=True)
         try:
-            return _run_command(session_id, int(command_id), confirmation_token)
+            return _run_command(session_id, int(command_id), confirmation_token,
+                                acknowledge_cascade=acknowledge_cascade)
         except ConnectionFailure as error:
             if error.code == "postgres_recovery_required":
                 from .observability import recovery_failure

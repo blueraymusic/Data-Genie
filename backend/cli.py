@@ -166,11 +166,16 @@ class Console:
                 continue
             command_id = _command_id(command)
             token = command.get("confirmation_token")
-            confirmed = self.assume_yes
+            cascades = (command.get('preview') or {}).get('cascade_deletes', [])
+            for cascade in cascades:
+                self.say(f"Cascading delete: {cascade['rows']} row(s) from {cascade['table']}.")
+            confirmed = self.assume_yes and not cascades
             if not confirmed and self.interactive:
-                confirmed = self.input("Run this command? [y/N] ").strip().lower() in {"y", "yes"}
+                prompt = 'Run this command and approve the cascading deletes? [y/N] ' if cascades else 'Run this command? [y/N] '
+                confirmed = self.input(prompt).strip().lower() in {"y", "yes"}
             if confirmed:
-                result = workbench.confirm_command(self.session_id, command_id, token)
+                result = workbench.confirm_command(self.session_id, command_id, token,
+                                                   **({'acknowledge_cascade': True} if cascades else {}))
                 self.display_result(result, show_sql=False)
             else:
                 workbench.decline_command(self.session_id, command_id, token)

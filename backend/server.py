@@ -654,8 +654,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(workbench.submit_request(session_id, payload.get("sql", ""), raw_sql=True))
             if parsed.path == "/api/commands/prepare-undo":
                 return self.json(workbench.prepare_undo(session_id, int(payload.get("command_id", 0))))
-            actions = {"/api/commands/confirm": workbench.confirm_command,
-                       "/api/commands/decline": workbench.decline_command,
+            if parsed.path == "/api/commands/confirm":
+                return self.json(workbench.confirm_command(session_id, int(payload.get("command_id", 0)),
+                    payload.get("confirmation_token"), acknowledge_cascade=payload.get("acknowledge_cascade") is True))
+            actions = {"/api/commands/decline": workbench.decline_command,
                        "/api/commands/reconcile": workbench.reconcile_command}
             if parsed.path in actions:
                 action = actions[parsed.path]
