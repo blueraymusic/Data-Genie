@@ -1,0 +1,380 @@
+.observability {
+  --outcome-tone: var(--ink-soft);
+  --chart-rule: color-mix(in srgb, var(--rule) 75%, transparent);
+  width: 100%;
+  min-width: 0;
+  max-width: 1050px;
+  margin-inline: auto;
+}
+
+.observability .dashboard-header,
+.observability .dashboard-controls,
+.observability .panel-heading,
+.observability .event-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.workspace-page .observability h1 {
+  margin-bottom: 4px;
+}
+
+.workspace-page .observability .lead {
+  margin: 0;
+}
+
+.observability .sample-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--lapis-wash);
+  color: var(--lapis);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.observability .sample-badge i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.observability .dashboard-controls {
+  margin-block: 18px 14px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.observability .source-select,
+.observability .event-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.observability .source-select {
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+
+.workspace-page .observability select,
+.workspace-page .observability input[type='search'] {
+  width: auto;
+  min-height: 36px;
+  padding: 6px 10px;
+}
+
+.observability .source-select select {
+  margin-block: 4px;
+}
+
+.observability .overview-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.observability .metric-card,
+.observability .dashboard-panel {
+  min-width: 0;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--paper);
+}
+
+.observability .metric-card {
+  padding: 13px 16px;
+}
+
+.observability .metric-card dt {
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.observability .metric-card dd {
+  margin: 6px 0 3px;
+  font: 500 32px/1 var(--serif);
+  font-variant-numeric: tabular-nums;
+}
+
+.observability .metric-card small {
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.observability .metric-unresolved dd {
+  color: var(--change);
+}
+
+.observability .dashboard-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(220px, 1fr);
+  gap: 14px;
+  margin-block: 14px;
+}
+
+.observability .panel-heading {
+  padding: 14px 16px 11px;
+}
+
+.workspace-page .observability h2 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 28px;
+}
+
+.workspace-page .observability .panel-heading p {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.observability .chart-legend,
+.observability .chart-legend span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.observability .chart-legend {
+  gap: 12px;
+}
+
+.observability .chart-legend span::before {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--lapis);
+  content: '';
+}
+
+.observability .chart-legend span:last-child::before {
+  background: var(--remove);
+}
+
+.observability .volume-chart {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  gap: 8px;
+  margin: 0;
+  padding: 5px 16px 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.observability .chart-scale {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 155px;
+  color: var(--ink-soft);
+  text-align: right;
+  font-size: 11px;
+  line-height: 11px;
+}
+
+.observability .chart-bars {
+  display: flex;
+  gap: clamp(2px, 0.45vw, 7px);
+  height: 150px;
+  border-bottom: 1px solid var(--rule);
+  background: repeating-linear-gradient(
+    to top,
+    transparent 0 calc(25% - 1px),
+    var(--chart-rule) calc(25% - 1px) 25%
+  );
+}
+
+.observability .chart-column {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: flex-end;
+}
+
+.observability .chart-bar {
+  display: flex;
+  align-items: flex-end;
+  width: 100%;
+  height: var(--volume);
+  overflow: hidden;
+  border-radius: 3px 3px 0 0;
+  background: color-mix(in srgb, var(--lapis) 82%, var(--paper));
+}
+
+.observability .chart-column:hover .chart-bar {
+  background: var(--lapis);
+}
+
+.observability .chart-bar span {
+  width: 100%;
+  height: var(--failed);
+  background: var(--remove);
+}
+
+.observability .chart-times {
+  display: grid;
+  grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+  padding-top: 5px;
+  color: var(--ink-soft);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.observability .recovery-list {
+  display: grid;
+  gap: 3px;
+  padding: 0 9px 11px;
+}
+
+.observability .recovery-row {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  min-height: 42px;
+  padding: 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+}
+
+.observability .recovery-row > span:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.observability .recovery-row:hover,
+.observability .recovery-row[aria-pressed='true'] {
+  border-color: var(--rule);
+  background: var(--lapis-wash);
+}
+
+.observability .recovery-track {
+  display: block;
+  overflow: hidden;
+  height: 5px;
+  border-radius: 6px;
+  background: var(--sunken);
+}
+
+.observability .recovery-track i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--outcome-tone);
+}
+
+.observability .success {
+  --outcome-tone: var(--add);
+}
+
+.observability .warning {
+  --outcome-tone: var(--change);
+}
+
+.observability .failure {
+  --outcome-tone: var(--remove);
+}
+
+.observability .event-controls {
+  flex-wrap: wrap;
+}
+
+.workspace-page .observability .event-controls input[type='search'] {
+  width: min(185px, 100%);
+}
+
+.observability .event-table-wrap {
+  overflow: auto;
+}
+
+.observability .event-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.observability .event-table-wrap th,
+.observability .event-table-wrap td {
+  padding: 8px 12px;
+  border-top: 1px solid var(--rule);
+}
+
+.observability .event-table-wrap th {
+  background: color-mix(in srgb, var(--paper) 55%, var(--chalk));
+  color: var(--ink-soft);
+  font-weight: 600;
+}
+
+.observability .event-table-wrap :is(th, td):first-child {
+  padding-left: 16px;
+}
+
+.observability .event-table-wrap td:first-child,
+.observability .event-table-wrap td:last-child {
+  font-variant-numeric: tabular-nums;
+}
+
+.observability .event-table-wrap td:first-child {
+  color: var(--ink-soft);
+}
+
+.observability .outcome {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--outcome-tone) 10%, var(--paper));
+  color: var(--outcome-tone);
+  font-size: 12px;
+}
+
+.observability .empty-events {
+  height: 80px;
+  color: var(--ink-soft);
+  text-align: center;
+}
+
+.observability .event-pagination {
+  padding: 9px 16px;
+  border-top: 1px solid var(--rule);
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+
+.workspace-page .observability .event-pagination .btn {
+  min-height: 34px;
+  margin-left: 4px;
+}
+
+@media (max-width: 680px) {
+  .observability .overview-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .observability .dashboard-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 440px) {
+  .observability .chart-times span:nth-child(2n) {
+    visibility: hidden;
+  }
+
+  .observability .dashboard-controls .source-select {
+    padding-inline-start: 12px;
+  }
+}

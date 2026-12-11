@@ -1,0 +1,69 @@
+.workspace-page .report-charts {
+  display: grid;
+  gap: 28px;
+  margin-top: 28px;
+}
+.workspace-page .report-chart {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin: 0;
+  padding-top: 18px;
+  border-top: 1px solid var(--rule);
+}
+.workspace-page .report-chart figcaption {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.workspace-page .report-chart figcaption strong {
+  font: 500 22px/1.15 var(--serif);
+}
+.workspace-page .report-chart figcaption span {
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+.workspace-page .report-chart .bars,
+.workspace-page .report-chart .line-chart {
+  padding: clamp(8px, 2vw, 18px);
+}
+.workspace-page .report-chart .bar {
+  grid-template-columns: minmax(44px, 1fr) minmax(0, 2fr) minmax(0, max-content);
+  gap: clamp(6px, 1.5vw, 16px);
+}
+.workspace-page .report-chart .bar > span:last-child {
+  overflow-wrap: anywhere;
+}
+.workspace-page .report-chart-values {
+  min-width: 0;
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+.workspace-page .report-chart-values > summary {
+  width: fit-content;
+  padding-block: 6px;
+  color: var(--lapis);
+  cursor: pointer;
+}
+.workspace-page .report-chart-values table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-block: 6px 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.workspace-page .report-chart-values th,
+.workspace-page .report-chart-values td {
+  padding: 8px;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+}
+.workspace-page .report-chart-values tr > :last-child {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 600px) {
+  .workspace-page .report-chart .line-chart text {
+    font-size: 18px;
+  }
+}

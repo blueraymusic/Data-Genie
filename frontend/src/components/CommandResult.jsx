@@ -1,81 +1,31 @@
 import { useState } from 'react';
 import { SqlBlock } from './SqlBlock';
 import { ResultTable, Cell } from './ResultTable';
+import { DataChart } from './DataChart';
 import { formatTime } from '../lib/api';
 import { api } from '../lib/api';
 import { resultHeadline, chartNumber, isNumeric } from '../lib/resultData';
+import '../styles/sql-review.css';
+import { canConfirmCommand, databaseAccess } from '../lib/access';
 export const operationOf = (command) =>
   command.sql_operation ||
   (!['read', 'write'].includes(command.operation) && command.operation) ||
   (command.kind === 'SELECT' ? 'SELECT' : command.sql?.trim().split(/\s/)[0]) ||
   'SQL';
 
-function Chart({ rows, type }) {
-  if (type === 'bar') {
-    const values = rows.map((row) => chartNumber(row.value)),
-      min = Math.min(...values, 0),
-      max = Math.max(...values, 0),
-      range = max - min || 1,
-      zero = (-min / range) * 100;
-    return (
-      <div className="bars" role="img" aria-label="Values by category">
-        {rows.map((row, index) => (
-          <div className="bar" key={index}>
-            <span title={String(row.label)}>{String(row.label ?? 'NULL')}</span>
-            <div className="bar-track">
-              <span className="bar-zero" style={{ left: zero + '%' }} />
-              <i
-                className={values[index] < 0 ? 'negative' : undefined}
-                style={{
-                  left: (values[index] < 0 ? ((values[index] - min) / range) * 100 : zero) + '%',
-                  width: (Math.abs(values[index]) / range) * 100 + '%',
-                }}
-              />
-            </div>
-            <span>
-              <Cell value={row.value} />
-            </span>
-          </div>
-        ))}
-      </div>
-    );
-  }
-  const values = rows.map((row) => chartNumber(row.total)),
-    max = Math.max(...values, 0),
-    min = Math.min(...values, 0),
-    x = (index) => 32 + (index * 576) / Math.max(values.length - 1, 1),
-    y = (value) => 188 - ((value - min) / (max - min || 1)) * 156;
-  return (
-    <svg viewBox="0 0 640 220" className="line-chart" role="img" aria-label="Trend over time">
-      <line x1="32" x2="608" y1={y(0)} y2={y(0)} stroke="var(--rule)" />
-      <polyline
-        fill="none"
-        stroke="var(--lapis)"
-        strokeWidth="2.5"
-        points={values.map((value, index) => x(index) + ',' + y(value)).join(' ')}
-      />
-      {values.map((value, index) => (
-        <g key={index}>
-          <circle cx={x(index)} cy={y(value)} r="4" fill="var(--lapis)">
-            <title>
-              {rows[index].period}: {rows[index].total}
-            </title>
-          </circle>
-          {(index % Math.max(1, Math.ceil(rows.length / 8)) === 0 || index === rows.length - 1) && (
-            <text x={x(index)} y="212" fontSize="10" textAnchor="middle" fill="var(--ink-soft)">
-              {rows[index].period}
-            </text>
-          )}
-        </g>
-      ))}
-    </svg>
-  );
-}
-
-export function ResultOutput({ command, sessionId, onUseSuggestion }) {
+export function ResultOutput({ command, sessionId, onUseSuggestion, canExport = true }) {
   const data = command.result?.payload || command,
     initialRows = data.rows || [],
+    spec =
+      data.chart &&
+      ['bar', 'line'].includes(data.chart.type) &&
+      ['x', 'y', 'title'].every(
+        (key) => typeof data.chart[key] === 'string' && data.chart[key].length > 0,
+      )
+        ? data.chart
+        : null,
     type =
+      spec?.type ||
       data.visualization ||
       (command.sql?.includes(' AS period')
         ? 'line'
@@ -105,6 +55,7 @@ export function ResultOutput({ command, sessionId, onUseSuggestion }) {
     }
   }
   const tableProps = {
+    canExport,
     rows,
     truncated: hasMore,
     loadingMore,
@@ -118,7 +69,11 @@ export function ResultOutput({ command, sessionId, onUseSuggestion }) {
     (data.result_type === 'summary' || command.has_aggregation) &&
     rows.length === 1 &&
     Object.values(rows[0]).some(isNumeric);
-  const chartKeys = type === 'bar' ? ['label', 'value'] : ['period', 'total'];
+  const chartKeys = spec
+    ? [spec.x, spec.y]
+    : type === 'bar'
+      ? ['label', 'value']
+      : ['period', 'total'];
   const canChart =
     ['bar', 'line'].includes(type) &&
     rows.length > 0 &&
@@ -129,7 +84,7 @@ export function ResultOutput({ command, sessionId, onUseSuggestion }) {
     <>
       {!summary && (rows.length > 0 || operationOf(command) === 'SELECT' || data.inventory) && (
         <div className="result-heading">
-          <h3>{resultHeadline(command, rows, hasMore)}</h3>
+          <h3>{spec?.title || resultHeadline(command, rows, hasMore)}</h3>
           {data.query_context?.filters?.length > 0 && (
             <p className="result-scope">{data.query_context.filters.join(' · ')}</p>
           )}
@@ -170,7 +125,16 @@ export function ResultOutput({ command, sessionId, onUseSuggestion }) {
           </div>
           {view === 'chart' ? (
             <>
-              <Chart rows={rows} type={type} />
+              <DataChart
+                points={rows.map((row) => ({ label: row[chartKeys[0]], value: row[chartKeys[1]] }))}
+                type={type}
+                title={spec?.title}
+              />
+              {hasMore && (
+                <p className="result-meta">
+                  Chart shows the loaded rows. Load more in the data table to include them.
+                </p>
+              )}
               <details className="chart-data">
                 <summary>View chart data</summary>
                 <ResultTable {...tableProps} />
@@ -212,8 +176,16 @@ export function ResultOutput({ command, sessionId, onUseSuggestion }) {
   );
 }
 
-export function Confirmation({ command, predecessors = [], onDecide, busy = false }) {
+export function Confirmation({
+  command,
+  predecessors = [],
+  onDecide,
+  busy = false,
+  permitted = true,
+  recoveryAction,
+}) {
   const [typed, setTyped] = useState('');
+  const [approvedCascade, setApprovedCascade] = useState(null);
   const operation = operationOf(command),
     target =
       command.preview?.table ||
@@ -222,7 +194,12 @@ export function Confirmation({ command, predecessors = [], onDecide, busy = fals
       'this table',
     count = command.preview?.affected_rows;
   const blocked = predecessors.some((previous) => previous.status !== 'executed');
+  const cascadeDeletes = command.preview?.cascade_deletes || [];
+  const cascadePreview = JSON.stringify([command.command_id, cascadeDeletes]);
+  const cascadeApproved = approvedCascade === cascadePreview;
   const drop = operation === 'DROP';
+  const dropsColumn = operation === 'ALTER' && /\bDROP\s+COLUMN\b/i.test(command.sql || '');
+  const destructive = drop || dropsColumn || operation === 'DELETE' || cascadeDeletes.length > 0;
   const action =
     {
       DELETE: 'Delete',
@@ -234,32 +211,56 @@ export function Confirmation({ command, predecessors = [], onDecide, busy = fals
       ALTER: 'Change',
       SELECT: 'Run',
     }[operation] || 'Run';
-  const label =
-    drop || ['CREATE', 'ALTER'].includes(operation)
+  const label = dropsColumn
+    ? `Delete column from ${target}`
+    : drop || ['CREATE', 'ALTER'].includes(operation)
       ? `${action} table ${target}`
       : ['DELETE', 'UPDATE', 'INSERT', 'REPLACE'].includes(operation) && Number.isInteger(count)
         ? `${action} ${count} ${count === 1 ? 'row' : 'rows'}`
         : `${action} ${operation === 'SELECT' ? 'step' : 'records'}`;
   return (
     <div
-      className={
-        'confirm' + (['DELETE', 'DROP'].includes(operation) ? ' destructive' : ' constructive')
-      }
+      className={'confirm' + (destructive ? ' destructive' : ' constructive')}
       role="alert"
       tabIndex="-1"
     >
       <b>
-        {drop
-          ? `This will drop table ${target}.`
-          : ['DELETE', 'UPDATE', 'INSERT', 'REPLACE'].includes(operation) && Number.isInteger(count)
-            ? `This will ${action.toLowerCase()} ${count} ${count === 1 ? 'row' : 'rows'} ${operation === 'DELETE' ? 'from' : operation === 'INSERT' ? 'to' : 'in'} ${target}.`
-            : `This will ${operation === 'SELECT' ? 'read' : 'change'} ${target}.`}
+        {command.undo_of
+          ? `Restore the previous value from command ${command.undo_of}.`
+          : dropsColumn
+            ? `This will delete a column and its values from ${target}.`
+            : drop
+              ? `This will drop table ${target}.`
+              : ['DELETE', 'UPDATE', 'INSERT', 'REPLACE'].includes(operation) &&
+                  Number.isInteger(count)
+                ? `This will ${action.toLowerCase()} ${count} ${count === 1 ? 'row' : 'rows'} ${operation === 'DELETE' ? 'from' : operation === 'INSERT' ? 'to' : 'in'} ${target}.`
+                : `This will ${operation === 'SELECT' ? 'read' : 'change'} ${target}.`}
       </b>
       <p>
         Review this change before you continue.
-        {['DELETE', 'DROP'].includes(operation) ? ' Deleted data cannot be restored here.' : ''}
+        {destructive ? ' Deleted data cannot be restored here.' : ''}
       </p>
       {command.preview_error && <p className="err">{command.preview_error}</p>}
+      {cascadeDeletes.length > 0 && (
+        <div>
+          <b>This change will also delete related rows.</b>
+          <ul>
+            {cascadeDeletes.map(({ table, rows }) => (
+              <li key={table}>
+                {rows} {rows === 1 ? 'row' : 'rows'} from {table}
+              </li>
+            ))}
+          </ul>
+          <label>
+            <input
+              type="checkbox"
+              checked={cascadeApproved}
+              onChange={(event) => setApprovedCascade(event.target.checked ? cascadePreview : null)}
+            />{' '}
+            I approve the cascading deletes
+          </label>
+        </div>
+      )}
       {drop && (
         <label className="drop-label">
           Type {target} to confirm
@@ -276,17 +277,32 @@ export function Confirmation({ command, predecessors = [], onDecide, busy = fals
           changes.
         </p>
       )}
+      {!permitted && (
+        <p className="muted">Your current database permissions do not allow this change.</p>
+      )}
       <div className="row">
         <button
-          className={'btn ' + (['DELETE', 'DROP'].includes(operation) ? 'warn' : 'pri')}
-          disabled={busy || blocked || Boolean(command.preview_error) || (drop && typed !== target)}
-          onClick={() => onDecide(command, false)}
+          className={'btn ' + (destructive ? 'warn' : 'pri')}
+          disabled={
+            !permitted ||
+            busy ||
+            blocked ||
+            Boolean(command.preview_error) ||
+            (cascadeDeletes.length > 0 && !cascadeApproved) ||
+            (drop && typed !== target)
+          }
+          onClick={() =>
+            cascadeDeletes.length
+              ? onDecide(command, false, false, cascadeApproved)
+              : onDecide(command, false)
+          }
         >
-          {busy ? 'Working…' : label}
+          {busy ? 'Working…' : command.undo_of ? 'Confirm undo' : label}
         </button>
         <button className="btn" disabled={busy} onClick={() => onDecide(command, true)}>
           Don’t run
         </button>
+        {recoveryAction}
       </div>
     </div>
   );
@@ -300,13 +316,27 @@ export function CommandOutput({
   actionable = true,
   sessionId,
   onUseSuggestion,
+  canExport = true,
+  permitted = true,
 }) {
   if (command.error || command.status === 'failed')
     return <p className="err">{command.error || 'This command failed.'}</p>;
   if (command.status === 'declined') return <p className="notrun">Not run. You declined this.</p>;
+  const checkStatus = actionable && permitted && command.can_reconcile && onDecide && (
+    <button
+      className={command.status === 'pending' ? 'btn quiet' : 'btn'}
+      disabled={busy}
+      onClick={() => onDecide(command, false, true)}
+    >
+      Check execution status
+    </button>
+  );
   if (command.requires_confirmation && command.status === 'pending')
     return actionable ? (
-      <Confirmation {...{ command, predecessors, onDecide, busy }} />
+      <Confirmation
+        {...{ command, predecessors, onDecide, busy, permitted }}
+        recoveryAction={checkStatus}
+      />
     ) : (
       <p className="muted">
         This command was not executed. Prepare the request in your current session to review it.
@@ -314,22 +344,81 @@ export function CommandOutput({
     );
   if (['pending', 'running'].includes(command.status))
     return (
-      <p className="muted">Waiting for the command to finish. Check History before retrying.</p>
+      <>
+        <p className="muted">Waiting for the command to finish. Check History before retrying.</p>
+        {checkStatus}
+      </>
     );
-  return <ResultOutput command={command} sessionId={sessionId} onUseSuggestion={onUseSuggestion} />;
+  return (
+    <ResultOutput
+      command={command}
+      sessionId={sessionId}
+      onUseSuggestion={onUseSuggestion}
+      canExport={canExport}
+    />
+  );
 }
 
-export function Translation({ request, workbench, onUseSuggestion }) {
+function SavedResultDetails({ children }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      className="saved-result-details"
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary>Show saved result</summary>
+      {open && children}
+    </details>
+  );
+}
+
+export function Translation({ request, workbench, onUseSuggestion, compactResult = false }) {
+  // Stored command outcomes are authoritative if a stale request summary disagrees.
+  const completed =
+    request.commands.length > 0 &&
+    request.commands.every((command) => command.status === 'executed' && !command.error);
+  const status = completed ? 'executed' : request.status;
+  const error = completed ? null : request.error;
   const hasSql = request.commands.some((command) => command.sql);
-  const hasOutput = !request.sending && (request.commands.length > 0 || request.error);
+  const stripTerminator = (text) => text?.trim().replace(/;\s*$/, '');
+  const rawSql = Boolean(
+    request.raw_sql ||
+    (request.commands.length === 1 &&
+      request.commands[0].sql &&
+      stripTerminator(request.text) === stripTerminator(request.commands[0].sql)),
+  );
+  const hasOutput = !request.sending && (request.commands.length > 0 || error);
   const waiting = request.commands.some(
     (command) => command.requires_confirmation && command.status === 'pending',
   );
-  const errorWithoutSql = request.error && !hasSql;
+  const errorWithoutSql =
+    error && !hasSql && !request.commands.some((command) => command.status === 'executed');
+  const output = (
+    <>
+      {error && !request.commands.some((command) => command.error) && (
+        <p className="err">{error}</p>
+      )}
+      {request.commands.map((command, index) => (
+        <div className="command-result" key={command.command_id || index}>
+          <CommandOutput
+            command={command}
+            predecessors={request.commands.slice(0, index)}
+            onDecide={workbench.decide}
+            busy={workbench.workingCommands.has(command.command_id)}
+            sessionId={workbench.session?.session_id}
+            onUseSuggestion={onUseSuggestion}
+            canExport={databaseAccess(workbench.session).permissions.export}
+            permitted={canConfirmCommand(workbench.session, command)}
+          />
+        </div>
+      ))}
+    </>
+  );
   return (
     <article
       className={'exchange' + (request.sending ? '' : ' ready')}
-      data-status={request.needs_clarification ? 'clarification' : request.status}
+      data-status={request.needs_clarification ? 'clarification' : status}
     >
       <div className="exchange-margin">
         <time>
@@ -341,18 +430,22 @@ export function Translation({ request, workbench, onUseSuggestion }) {
         <span className="exchange-status">
           {request.needs_clarification
             ? 'needs details'
-            : request.status === 'rejected'
-              ? hasSql
-                ? 'failed'
-                : 'not run'
-              : request.status}
+            : request.outcome_unknown
+              ? 'check outcome'
+              : status === 'rejected'
+                ? request.commands.some((command) => command.status === 'executed')
+                  ? 'partly executed'
+                  : hasSql
+                    ? 'failed'
+                    : 'not run'
+                : status}
         </span>
       </div>
       <div className="exchange-content">
         <div className={'translation' + (errorWithoutSql ? ' without-sql' : '')}>
-          <section className="request-panel" aria-label="Your request">
-            <h2 className="exchange-label">Your request</h2>
-            <p className="request-text">{request.text}</p>
+          <section className="request-panel" aria-label={rawSql ? 'Your SQL' : 'Your request'}>
+            <h2 className="exchange-label">{rawSql ? 'Your SQL' : 'Your request'}</h2>
+            <p className={'request-text' + (rawSql ? ' sql-request' : '')}>{request.text}</p>
           </section>
           {(hasSql || request.sending) && (
             <svg
@@ -370,7 +463,9 @@ export function Translation({ request, workbench, onUseSuggestion }) {
               errorWithoutSql
                 ? 'Data Genie response'
                 : hasSql || request.sending
-                  ? 'Generated SQL'
+                  ? rawSql
+                    ? 'SQL review'
+                    : 'Generated SQL'
                   : 'Database inspection'
             }
           >
@@ -378,11 +473,16 @@ export function Translation({ request, workbench, onUseSuggestion }) {
               {errorWithoutSql
                 ? 'Data Genie response'
                 : hasSql || request.sending
-                  ? 'Generated SQL'
+                  ? rawSql
+                    ? 'SQL review'
+                    : 'Generated SQL'
                   : 'Database inspection'}
             </h2>
             {request.sending ? (
-              <div className="skeleton" aria-label="Writing the SQL">
+              <div
+                className="skeleton"
+                aria-label={rawSql ? 'Checking the SQL' : 'Writing the SQL'}
+              >
                 <i />
                 <i />
                 <i />
@@ -392,9 +492,11 @@ export function Translation({ request, workbench, onUseSuggestion }) {
                 <p className="clarification-title">
                   {request.needs_clarification
                     ? 'A little more detail, please.'
-                    : 'This request wasn’t run.'}
+                    : request.outcome_unknown
+                      ? 'Check the saved outcome.'
+                      : 'This request wasn’t run.'}
                 </p>
-                <p>{request.error}</p>
+                <p>{error}</p>
                 {(request.choices?.length > 0 || request.suggestions?.length > 0) &&
                   onUseSuggestion && (
                     <div className="clarification-suggestions">
@@ -416,7 +518,11 @@ export function Translation({ request, workbench, onUseSuggestion }) {
                       ))}
                     </div>
                   )}
-                <small>No SQL run. No changes made.</small>
+                <small>
+                  {request.outcome_unknown
+                    ? 'The outcome could not be verified. Check History before retrying a change.'
+                    : 'No SQL run. No changes made.'}
+                </small>
               </div>
             ) : (
               request.commands.map((command, index) => (
@@ -442,21 +548,10 @@ export function Translation({ request, workbench, onUseSuggestion }) {
             <h2 className="exchange-label">
               {waiting ? 'Review change' : 'Result'} {waiting && <span>Confirmation required</span>}
             </h2>
-            {request.error && !request.commands.some((command) => command.error) ? (
-              <p className="err">{request.error}</p>
+            {compactResult && !waiting && status !== 'rejected' ? (
+              <SavedResultDetails>{output}</SavedResultDetails>
             ) : (
-              request.commands.map((command, index) => (
-                <div className="command-result" key={command.command_id || index}>
-                  <CommandOutput
-                    command={command}
-                    predecessors={request.commands.slice(0, index)}
-                    onDecide={workbench.decide}
-                    busy={workbench.workingCommands.has(command.command_id)}
-                    sessionId={workbench.session?.session_id}
-                    onUseSuggestion={onUseSuggestion}
-                  />
-                </div>
-              ))
+              output
             )}
           </section>
         )}

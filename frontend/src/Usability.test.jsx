@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render as baseRender, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ResultTable } from './components/ResultTable';
 import { Confirmation, ResultOutput, Translation } from './components/CommandResult';
@@ -7,8 +7,11 @@ import { exportRows, sortedRows } from './lib/resultData';
 import AskPage from './pages/AskPage';
 import { DatabaseForm } from './components/DatabaseForm';
 import { api } from './lib/api';
+import { Router } from './lib/router';
+const render = (ui) => baseRender(ui, { wrapper: Router });
 
 beforeEach(() => {
+  window.scrollTo = vi.fn();
   Element.prototype.scrollIntoView = vi.fn();
   vi.stubGlobal('fetch', vi.fn());
 });
@@ -24,6 +27,67 @@ it('explains how to recover when the Data Genie server cannot be reached', async
     recovery: 'restart_server',
     message: expect.stringContaining('npm start'),
   });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('retries a read once when the gateway returns an HTML error', async () => {
+  fetch.mockResolvedValueOnce({
+    ok: false,
+    status: 502,
+    json: async () => {
+      throw new SyntaxError('Expected JSON');
+    },
+  });
+  fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ sessions: [] }) });
+  await expect(api('/api/sessions', { sessionId: 'saved-database' })).resolves.toEqual({
+    sessions: [],
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[1]).toEqual(fetch.mock.calls[0]);
+});
+
+it('does not replay failed writes or reads the server marked unsafe to retry', async () => {
+  fetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  await expect(api('/api/commands/confirm', { method: 'POST', body: {} })).rejects.toMatchObject({
+    code: 'app_unavailable',
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  fetch.mockResolvedValueOnce({
+    ok: false,
+    status: 503,
+    json: async () => ({ retry_safe: false, recovery: 'check_history' }),
+  });
+  await expect(api('/api/history')).rejects.toMatchObject({
+    status: 503,
+    recovery: 'check_history',
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('treats an unreadable success response to a write as an unknown outcome', async () => {
+  fetch.mockResolvedValue({
+    ok: true,
+    status: 200,
+    json: async () => {
+      throw new SyntaxError('Expected JSON');
+    },
+  });
+  await expect(
+    api('/api/commands/confirm', { method: 'POST', body: {} }),
+  ).rejects.not.toHaveProperty('status');
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('cancels a queued read retry when the caller aborts', async () => {
+  fetch.mockRejectedValue(new TypeError('Failed to fetch'));
+  const controller = new AbortController();
+  const cancelled = expect(
+    api('/api/sessions', { signal: controller.signal }),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  controller.abort();
+  await cancelled;
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 it('connects PostgreSQL with credentials masked and changes disabled by default', async () => {
@@ -67,6 +131,7 @@ it('tests a PostgreSQL connection and clears stale connection feedback after edi
   await events.click(screen.getByRole('button', { name: 'Test connection', exact: true }));
   expect(await screen.findByText('Connected to shop · public · 2 tables')).toBeTruthy();
   expect(fetch.mock.calls[0][0]).toBe('/api/connections/test');
+  await events.click(screen.getByText('Connection options'));
   await events.type(screen.getByLabelText('Schema'), 'other');
   expect(screen.queryByText('Connected to shop · public · 2 tables')).toBeNull();
 });
@@ -83,6 +148,7 @@ it('accepts a numeric clarification answer and keeps the original goal visible',
       workbench={{
         session: {
           tables: ['customers'],
+          ai: { enabled: true },
           pending_intent: 'Generate sample customers with integer IDs.',
         },
         feed: [
@@ -281,6 +347,7 @@ it('shows the actual follow-up table and filters and flags a changed selection',
     workbench: {
       session: {
         tables: ['customers', 'sales'],
+        ai: { enabled: true },
         conversation_context: {
           tables: ['customers'],
           filters: ['state: Iowa'],

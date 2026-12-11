@@ -42,7 +42,7 @@ def public_ai_settings():
     config = gemini_settings()
     return {
         "enabled": bool(config["api_key"]),
-        "provider": "Gemini" if config["api_key"] else None,
+        "provider": "Data Genie AI" if config["api_key"] else None,
         "model": config["model"] if config["api_key"] else None,
     }
 
@@ -65,3 +65,7 @@ def public_url():
 
 def data_directory():
     return Path(value("GENIE_DATA_DIR").strip() or str(ROOT / "db")).expanduser().resolve()
+
+
+def hosted_feature(name):
+    return value(name) == "1" and value("GENIE_CLOUD_STATE") == "azure_sql" and bool(public_url())

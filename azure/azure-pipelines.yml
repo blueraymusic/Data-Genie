@@ -34,13 +34,15 @@ stages:
             inputs: { versionSpec: '3.12' }
           - script: |
               set -eu
-              python -m pip install -r azure/requirements.txt -r backend/requirements-postgres.txt
+              python -m pip install -r azure/requirements.txt -r backend/requirements-postgres.txt -r tests/requirements.txt
               npm ci
               npm test
               npm run build
               python -B -m unittest
-              python scripts/package_cloud.py --output "$(Build.ArtifactStagingDirectory)/data-genie.zip"
-              cp scripts/configure_cloud_firewall.py scripts/verify_cloud.py "$(Build.ArtifactStagingDirectory)/"
+              release_id=$(python -c 'import uuid; print(uuid.uuid4().hex)')
+              python scripts/package_cloud.py --output "$(Build.ArtifactStagingDirectory)/data-genie.zip" --release-id "$release_id"
+              printf '%s\n' "$release_id" > "$(Build.ArtifactStagingDirectory)/release-id.txt"
+              cp scripts/configure_cloud_firewall.py scripts/verify_cloud.py scripts/deploy_cloud.sh "$(Build.ArtifactStagingDirectory)/"
               git rev-parse HEAD > "$(Build.ArtifactStagingDirectory)/commit.txt"
             workingDirectory: $(Build.SourcesDirectory)/source
             displayName: Test and build the application
@@ -64,12 +66,7 @@ stages:
                     azureSubscription: ${{ parameters.azureServiceConnection }}
                     scriptType: bash
                     scriptLocation: inlineScript
-                    inlineScript: |
-                      set -eu
-                      python3 "$(Pipeline.Workspace)/application/configure_cloud_firewall.py" --check
-                      az webapp deploy --resource-group "$GENIE_RESOURCE_GROUP" --name "$GENIE_APP_NAME" --src-path "$(Pipeline.Workspace)/application/data-genie.zip" --type zip --clean true --restart true --only-show-errors
-                      hostname=$(az webapp show --resource-group "$GENIE_RESOURCE_GROUP" --name "$GENIE_APP_NAME" --query defaultHostName --output tsv)
-                      python3 "$(Pipeline.Workspace)/application/verify_cloud.py" "https://$hostname"
+                    inlineScript: bash "$(Pipeline.Workspace)/application/deploy_cloud.sh" "$(Pipeline.Workspace)/application"
                   env:
                     GENIE_RESOURCE_GROUP: ${{ parameters.resourceGroup }}
                     GENIE_APP_NAME: ${{ parameters.appName }}
